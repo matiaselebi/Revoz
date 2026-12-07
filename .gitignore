@@ -20,12 +20,18 @@ ROADMAP.md
 CONTEXTO_PROYECTO.md
 
 # Compilación del .exe (se publica en GitHub Releases, no en el repo)
+# vendor/: programas de terceros que build.bat baja solo (ver tools/get_vgmstream.py)
+/vendor/
 build/
 dist/
 *.spec
 
-# Plugins instalados por el usuario (no se suben al repo)
+# Plugins y mods instalados por el usuario: son de terceros y pueden hacer cosas que Revoz no hace (no se suben al repo).
+# Los ejemplos propios de Revoz están en examples/plugins/ y esos sí se suben.
 /plugins/
+/mods/
+# La biblioteca de Oodle es privada de Epic: Revoz la usa si está en la PC, pero nunca se sube
+**/oo2core_*.dll
 
 # Editores y sistema
 .vscode/

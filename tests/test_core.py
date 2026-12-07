@@ -84,14 +84,26 @@ def test_identify(tmp_path: Path, name, data, expected):
     assert scan.identify(p) == expected
 
 
-def test_classify():
-    mb = 1024 * 1024
-    assert scan.classify({scan.EASY: 500 * mb, scan.LOCKED: 900 * mb}) == "green"
-    # pocos sonidos sueltos (mods) no tapan el audio cifrado real
-    assert scan.classify({scan.EASY: 1 * mb, scan.LOCKED: 900 * mb, scan.PACK: 15 * mb}) == "locked"
-    assert scan.classify({scan.PACK: 900 * mb, scan.LOCKED: 1 * mb}) == "yellow"
-    assert scan.classify({scan.EASY: 1 * mb}) == "green"
-    assert scan.classify({}) == "red"
+def _fmt(kind: str, mb: int, folder: str = "sound") -> dict:
+    return {"kind": kind, "exts": [], "folder": folder, "bytes": mb * 1024 * 1024}
+
+
+def test_game_status_depends_on_the_important_formats():
+    # Assassin's Creed 1: las voces se extraen; los videos Bink no deciden nada
+    ac1 = {"Ubisoft (.forge)": _fmt(scan.PACK, 7000, "."), "Bink (video)": _fmt(scan.PACK, 300, "Videos")}
+    assert scan.essentials(ac1) == {"Ubisoft (.forge)"} and scan.status_of(ac1) == "green"
+    # Hozy: Unreal con Oodle (en parte); el soundtrack en MP3 es secundario
+    hozy = {"Unreal IoStore con Oodle": _fmt(scan.PACK, 6000, "CozyGame/Content/Paks"), "MP3": _fmt(scan.EASY, 100, "_Soundtrack")}
+    assert scan.status_of(hozy) == "yellow"
+    # Moving Out 2: bancos FMOD cifrados
+    assert scan.status_of({"FMOD (.bank) cifrado": _fmt(scan.LOCKED, 900), "Ogg Vorbis": _fmt(scan.EASY, 5, "music")}) == "locked"
+    # algo importante que necesita plugin: X aunque lo demás esté bien
+    assert scan.status_of({"Telltale (.ttarch)": _fmt(scan.PACK, 900), "WAV": _fmt(scan.EASY, 400)}) == "needs_plugin"
+    # un formato chiquito (menos del 3 %) no decide: unos sonidos cifrados del menú no tapan las voces
+    assert scan.status_of({"WAV": _fmt(scan.EASY, 900), "Audio cifrado/ofuscado (.ogg)": _fmt(scan.LOCKED, 10)}) == "green"
+    # si todo parece secundario, decide el que más pesa
+    assert scan.status_of({"Bink (video)": _fmt(scan.PACK, 500, "movies")}) == "green"
+    assert scan.status_of({}) == "red"
 
 
 def test_scan_dir(tmp_path: Path):
@@ -220,6 +232,16 @@ def test_scan_tells_format_folder_and_support(tmp_path):
     formats = dict(scan.dialogue_formats(r))
     assert formats["WAV"]["folder"] == "valve/sound" and formats["WAV"]["exts"] == [".wav"]
     assert scan.support("WAV", formats["WAV"]["kind"]) == scan.READ
-    assert scan.support("Wwise (.pck)", formats["Wwise (.pck)"]["kind"]) == scan.PLUGIN
+    assert scan.support("Wwise (.pck)", formats["Wwise (.pck)"]["kind"]) == scan.EXTRACT  # con vgmstream
     assert scan.support("RAGE (RPF7) cifrado", formats["RAGE (RPF7) cifrado"]["kind"]) == scan.ENCRYPTED
     assert list(formats)[0] == "Wwise (.pck)"  # primero el que más pesa
+
+
+def test_voice_languages_from_file_names():
+    assert scan.languages_of(["SoundData/pc/sounds_eng.pck", "SoundData/pc/sounds_spa.pck"]) == {
+        "en": "SoundData/pc/sounds_eng.pck", "es": "SoundData/pc/sounds_spa.pck"}
+    assert set(scan.languages_of(["DataPC_StreamedSoundseng.forge", "DataPC_StreamedSoundsspa.forge"])) == {"en", "es"}
+    assert set(scan.languages_of(["engine/Dialogue/m01_dialogue_fra.rpe", "engine/Dialogue/m01_dialogue_spa.rpe"])) == {"fr", "es"}
+    # sin el mismo archivo en otro idioma no cuenta: mapas, jugadores, palabras sueltas
+    assert scan.languages_of(["maps/de_dust.wav", "sound/player/pl_die1.wav", "vox/it.wav", "vox/us.wav",
+                              "music/06. El Club De Los Cuerpos.mp3"]) == {}

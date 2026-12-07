@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import html
 import json
+import logging
 import os
 import queue
 import re
@@ -56,7 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from revoz.core import keys, official, plugins, providers, scan, stores, transcribe, tts, valve
+from revoz.core import archives, covers, embedded, forge, keys, official, plugins, providers, scan, stores, transcribe, tts, unity, valve, vgm
 from revoz.core.cache import Cache
 from revoz.core import project as pj
 from revoz.core.plugins import GamePlugin, PluginInfo
@@ -91,14 +93,19 @@ DISABLED_FILE = DATA_DIR / "disabled_plugins.json"  # plugins desactivados (sigu
 MODELS_DIR = DATA_DIR / "models"  # modelos de Whisper descargados
 ENGINE_CACHE = DATA_DIR / "cache.db"  # transcripciones y traducciones ya hechas
 RESTART_FLAG = "--perfil"  # al reiniciar por cambio de idioma, abrir directo en el Perfil
+SCAN_WORKERS = 3  # juegos que se analizan al mismo tiempo
+COVERS_DIR = DATA_DIR / "covers"  # carátulas bajadas para juegos que no son de Steam
+LOG_FILE = DATA_DIR / "revoz.log"  # errores, para poder ver qué pasó (el .exe no tiene consola)
+log = logging.getLogger("revoz")
 STORE_COLOR = {"Epic": "#2a2a2a", "GOG": "#7b2fbe", "Folder": "#9a6700", "Manual": "#1f6feb"}
 
 COVER = QSize(150, 225)
 STATUS_TEXT = {
     "plugin": N_("Compatible gracias a un plugin"),
-    "green": N_("Audio legible: fácil de traducir"),
-    "yellow": N_("Audio empaquetado sin cifrar: necesita un plugin que lo extraiga"),
-    "locked": N_("Audio cifrado: necesita un plugin con la clave del juego"),
+    "green": N_("Revoz lee o extrae los diálogos: fácil de traducir"),
+    "yellow": N_("Una parte de los diálogos todavía no se puede leer"),
+    "needs_plugin": N_("Los diálogos necesitan un plugin"),
+    "locked": N_("Los diálogos están cifrados: no se pueden leer"),
     "red": N_("No se encontró audio"),
     "scanning": N_("Analizando…"),
     "pending": N_("En cola para analizar"),
@@ -107,23 +114,26 @@ BADGE_COLOR = {
     "plugin": "#2ea043",
     "green": "#2ea043",
     "yellow": "#d29922",
+    "needs_plugin": "#da3633",
     "locked": "#da3633",
     "red": "#da3633",
     "scanning": "#6e7681",
     "pending": "#6e7681",
 }
-STATUS_RANK = ["plugin", "green", "yellow", "locked", "red"]  # de mejor a peor
+STATUS_RANK = ["plugin", "green", "yellow", "needs_plugin", "locked", "red"]  # de mejor a peor
 STORE_NAMES = {"Folder": N_("Carpeta")}  # nombre a mostrar de cada origen
 LIBRARY_FILTERS = [
     (N_("Todos los juegos"), ""),
     (N_("Fáciles de traducir"), "easy"),
-    (N_("Necesitan plugin"), "needs_plugin"),
+    (N_("Se pueden en parte"), "partial"),
+    (N_("Necesitan plugin o están cifrados"), "needs_plugin"),
     (N_("Sin audio"), "none"),
     (N_("Analizándose"), "scanning"),
 ]
 LIBRARY_FILTER_STATUSES = {
     "easy": {"green", "plugin"},
-    "needs_plugin": {"yellow", "locked"},
+    "partial": {"yellow"},
+    "needs_plugin": {"needs_plugin", "locked"},
     "none": {"red"},
     "scanning": {"pending", "scanning"},
 }
@@ -142,14 +152,23 @@ def cover_pixmap(versions: list[Game], status: str | None, size: QSize = COVER) 
     p.setRenderHint(QPainter.Antialiasing)
     cover = next((v.cover for v in versions if v.cover), None)
     src = QPixmap(str(cover)) if cover else QPixmap()
-    if not src.isNull():
+    if not src.isNull() and src.width() > src.height() * 0.8:  # horizontal: entera y centrada, sin estirar
+        tiny = src.scaled(12, 18, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)  # fondo: la misma imagen desenfocada
+        p.drawPixmap(0, 0, tiny.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+        p.fillRect(pm.rect(), QColor(0, 0, 0, 110))
+        fit = src.scaledToWidth(size.width(), Qt.SmoothTransformation)
+        p.drawPixmap(0, (size.height() - fit.height()) // 2, fit)
+    elif not src.isNull():
         p.drawPixmap(0, 0, src.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
     else:
         p.setPen(QColor("#e6e6e6"))
         p.drawText(pm.rect().adjusted(10, 10, -10, -10), Qt.AlignCenter | Qt.TextWordWrap, game.name)
 
-    # Etiqueta de tienda arriba a la derecha. Steam solo no lleva; varias tiendas: "STEAM + EPIC".
-    if len(versions) > 1 or game.store in STORE_COLOR:
+    # Etiqueta de tienda arriba a la derecha, solo si dice algo útil: Epic, GOG o varias tiendas ("STEAM + EPIC").
+    # Los agregados a mano o de una carpeta de juegos no llevan.
+    stores_shown = [v for v in versions if v.store not in ("Manual", "Folder")]
+    if len(stores_shown) > 1 or (stores_shown and stores_shown[0].store in ("Epic", "GOG")):
+        versions = stores_shown
         f = QFont()
         f.setBold(True)
         f.setPixelSize(max(9, size.width() // 14))
@@ -174,7 +193,7 @@ def cover_pixmap(versions: list[Game], status: str | None, size: QSize = COVER) 
         x, y, w = r.x(), r.y(), r.width()
         if status in ("green", "plugin"):
             p.drawPolyline([QPointF(x + w * 0.27, y + w * 0.52), QPointF(x + w * 0.44, y + w * 0.68), QPointF(x + w * 0.74, y + w * 0.34)])
-        elif status in ("red", "locked"):
+        elif status in ("red", "locked", "needs_plugin"):
             p.drawLine(QPointF(x + w * 0.32, y + w * 0.32), QPointF(x + w * 0.68, y + w * 0.68))
             p.drawLine(QPointF(x + w * 0.68, y + w * 0.32), QPointF(x + w * 0.32, y + w * 0.68))
         else:
@@ -219,6 +238,8 @@ class _Bus(QObject):
     """Lleva resultados de hilos de fondo al hilo de la UI."""
 
     started = Signal(str)
+    cover_ready = Signal(str, str)  # appid, archivo de la carátula
+    icon_cover = Signal(str, str)  # appid, .exe del juego (sin carátula en Steam: se arma con su ícono)
     scanned = Signal(str, object)
     checked = Signal(bool, str)
     official = Signal(object)  # idiomas oficiales según Steam ({nombre: con voces}) o None
@@ -250,6 +271,7 @@ class GamePage(QWidget):
         self.bus.checked.connect(self._on_checked)
         self.bus.official.connect(self._on_official)
         self._official: dict | None = None
+        self._local_langs: dict[str, str] = dict(getattr(result, "languages", {}) or {})  # voces que trae, por nombre
         self.official_label = QLabel()
         self.official_label.setWordWrap(True)
 
@@ -308,6 +330,12 @@ class GamePage(QWidget):
         self.language = QComboBox()
         for code, name in providers.TARGET_LANGUAGES:
             self.language.addItem(tr(name), code)
+        saved = defaults.get("language", "")
+        if isinstance(saved, str) and saved.startswith(providers.CUSTOM):  # uno escrito antes para este juego
+            self.language.addItem(saved[len(providers.CUSTOM) :], saved)
+        self.language.addItem(tr("Otro idioma o acento…"), "other")
+        self._last_language = 0
+        self.language.activated.connect(self._pick_other_language)
         self.language.currentIndexChanged.connect(lambda: self.lang_state.clear())
         self.language.currentIndexChanged.connect(self._show_official)
         self.check = QPushButton(tr("Comprobar idioma"))
@@ -335,7 +363,7 @@ class GamePage(QWidget):
 
         translate = QPushButton(tr("Traducir voces →"))
         translate.setObjectName("primary")
-        extracted = (game.path / valve.FOLDER / valve.MAP_FILE).is_file()  # ya se sacaron audios de los paquetes
+        extracted = (valve.extract_dir(game.path) / valve.MAP_FILE).is_file()  # ya se sacaron audios de los paquetes
         can_translate = bool(plugin) or result.status == "green" or extracted
         translate.setEnabled(can_translate)
         translate.setToolTip(
@@ -351,31 +379,11 @@ class GamePage(QWidget):
         open_dir = QPushButton(tr("Abrir carpeta del juego"))
         open_dir.clicked.connect(lambda: _open_folder(game.path))
 
-        # --- compatibilidad (plugin del juego) ---
-        if plugin:
-            compat_text = tr("✓ Compatible con el plugin {name} v{version} (de {author})", name=plugin.name, version=plugin.version, author=plugin.author)
-        else:
-            compat_text = tr("Este juego no tiene plugin instalado.")
-        compat_label = QLabel(compat_text + "\n\n" + tr("ID del juego para plugins: {id}", id=game.appid))
-        compat_label.setWordWrap(True)
-        compat_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        add_plugin = QPushButton(tr("Agregar plugin para este juego"))
-        add_menu = QMenu(add_plugin)
-        add_menu.addAction(tr("Desde un .zip…"), lambda: on_add_plugin(True))
-        add_menu.addAction(tr("Desde una carpeta…"), lambda: on_add_plugin(False))
-        add_plugin.setMenu(add_menu)
-        compat_lay = QVBoxLayout()
-        compat_lay.addWidget(compat_label)
-        compat_lay.addWidget(add_plugin, alignment=Qt.AlignLeft)
-        compat_box = QGroupBox(tr("Compatibilidad"))
-        compat_box.setLayout(compat_lay)
-
         right.addWidget(title)
         right.addLayout(version_row)
         right.addWidget(info)
         right.addWidget(open_dir, alignment=Qt.AlignLeft)
-        right.addWidget(self._dialogue_box(result, plugin, on_add_plugin, self._extract))
-        right.addWidget(compat_box)
+        right.addWidget(self._dialogue_box(result, plugin, on_add_plugin, self._extract, game.appid))
         right.addWidget(api_box)
         right.addWidget(translate, alignment=Qt.AlignLeft)
         right.addStretch()
@@ -407,17 +415,19 @@ class GamePage(QWidget):
         self.language.currentIndexChanged.connect(remember)
         if game.store == "Steam":
             self._ask_official(game.appid)
+        self._show_official()
 
     @staticmethod
-    def _dialogue_box(result: ScanResult, plugin, on_add_plugin, on_extract=None) -> QGroupBox:
-        """Dónde están los audios del juego, en qué formato, y si Revoz los lee, necesita un plugin o están cifrados."""
+    def _dialogue_box(result: ScanResult, plugin, on_add_plugin, on_extract=None, appid: str = "") -> QGroupBox:
+        """Dónde están los audios del juego, en qué formato, si Revoz los lee, necesita un plugin o están cifrados,
+        y el plugin del juego (si tiene) con el botón para agregar uno."""
         box = QGroupBox(tr("Diálogos"))
         lay = QVBoxLayout(box)
         found = scan.dialogue_formats(result)
         if not found:
             lay.addWidget(QLabel(tr("No se encontraron archivos de audio.")))
-            return box
         needs_plugin = can_extract = False
+        important = scan.essentials(result.formats)
         for fmt, info in found:
             state = scan.support(fmt, info["kind"])
             if plugin and state == scan.PLUGIN:
@@ -427,57 +437,102 @@ class GamePage(QWidget):
             elif state == scan.EXTRACT:
                 text, color = tr("se puede extraer"), "#3fb950"
                 can_extract = True
+            elif state == scan.PARTIAL:
+                text, color = tr("se puede extraer en parte (lo comprimido con Oodle necesita oo2core_*.dll)"), "#d29922"
+                can_extract = True
             elif state == scan.PLUGIN:
                 text, color = tr("necesita un plugin"), "#d29922"
                 needs_plugin = True
             else:
                 text, color = tr("cifrado: no se puede"), "#f85149"
             folder = info["folder"] if info["folder"] not in ("", ".") else tr("repartidos en toda la carpeta del juego")
+            extra = "" if fmt in important else f" <span style='color:#8b949e'>({html.escape(tr('no imprescindible'))})</span>"
             row = QLabel(
                 f"<b>{html.escape(fmt)}</b> ({html.escape(', '.join(info['exts']))}) - "
-                + f"<span style='color:{color}'>{html.escape(text)}</span><br>"
+                + f"<span style='color:{color}'>{html.escape(text)}</span>{extra}<br>"
                 + html.escape(tr("Carpeta: {path}", path=folder) + f"  ·  {info['bytes'] / 1048576:,.0f} MB")
             )  # fmt: skip
             row.setWordWrap(True)
             row.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lay.addWidget(row)
+        if plugin:
+            done = QLabel(tr("✓ Plugin instalado: {name} v{version} (de {author})", name=plugin.name, version=plugin.version, author=plugin.author))
+            done.setStyleSheet("color: #3fb950;")
+            lay.addWidget(done)
+        buttons = QHBoxLayout()
         if can_extract and on_extract:
             extract = QPushButton(tr("Extraer…"))
             extract.setObjectName("primary")
             extract.setToolTip(tr("Saca los audios del paquete a la carpeta Revoz del juego para poder traducirlos."))
             extract.clicked.connect(on_extract)
-            lay.addWidget(extract, alignment=Qt.AlignLeft)
-        if needs_plugin:
-            add = QPushButton(tr("Agregar plugin"))
-            menu = QMenu(add)
-            menu.addAction(tr("Desde un .zip…"), lambda: on_add_plugin(True))
-            menu.addAction(tr("Desde una carpeta…"), lambda: on_add_plugin(False))
-            add.setMenu(menu)
-            lay.addWidget(add, alignment=Qt.AlignLeft)
+            buttons.addWidget(extract)
+        add = QPushButton(tr("Agregar plugin"))
+        add.setToolTip(tr("Para formatos que Revoz todavía no lee solo (por ejemplo, uno de la comunidad para este juego)."))
+        menu = QMenu(add)
+        menu.addAction(tr("Desde un .zip…"), lambda: on_add_plugin(True))
+        menu.addAction(tr("Desde una carpeta…"), lambda: on_add_plugin(False))
+        add.setMenu(menu)
+        if needs_plugin and not (can_extract and on_extract):  # si es lo único que se puede hacer, se destaca
+            add.setObjectName("primary")
+        buttons.addWidget(add)
+        buttons.addStretch()
+        lay.addLayout(buttons)
+        if appid:
+            ident = QLabel(tr("ID del juego para plugins: {id}", id=appid))
+            ident.setObjectName("hint")
+            ident.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lay.addWidget(ident)
         return box
 
     def _extract(self) -> None:
         """Saca los audios de los paquetes del juego a <juego>/Revoz, con aviso de espacio y progreso."""
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            items = valve.find(self.game.path)
+            # Valve, Wwise / FMOD / CRI, y paquetes propios con WAV adentro
+            clips = unity.find(self.game.path) if unity.available() else []
+            banks = vgm.find(self.game.path)
+            if clips:  # en Unity, el lector de Unity ya saca los bancos FMOD de los .resource (y con nombre)
+                banks = [b for b in banks if b.path.suffix.lower() not in (".resource", ".ress")]
+            items = valve.find(self.game.path) + banks + clips + embedded.find(self.game.path) + archives.find(self.game.path)
         finally:
             QApplication.restoreOverrideCursor()
         if not items:
             QMessageBox.information(self, "Revoz", tr("No se encontraron audios dentro de los paquetes."))
             return
-        voices = [i for i in items if valve.is_voice(i.inner)]
+        game_path = self.game.path
+
+        def voice(i) -> bool:
+            if isinstance(i, valve.Item):
+                return valve.is_voice(i.inner)
+            if isinstance(i, archives.Item) and i.fmt == "Ubisoft (.forge)":
+                return forge.is_voice(i.path)
+            rel = i.path.relative_to(game_path).as_posix()
+            return unity.is_voice(rel) if isinstance(i, (unity.Item, archives.Item)) else vgm.is_voice(rel)
+
+        def amount(its) -> int:  # los paquetes con WAV adentro cuentan cada WAV
+            return sum(i.count if isinstance(i, embedded.Item) else 1 for i in its)
+
+        voices = [i for i in items if voice(i)]
         mb = lambda its: sum(i.size for i in its) / 1048576  # noqa: E731
-        target = self.game.path / valve.FOLDER
+        target = valve.extract_dir(self.game.path)
+        drive = next((p for p in (target, *target.parents) if p.exists()), self.game.path)
         try:
-            free = shutil.disk_usage(self.game.path).free / 1048576
+            free = shutil.disk_usage(drive).free / 1048576
         except OSError:
             free = 0
-        box = QMessageBox(QMessageBox.Question, "Revoz", tr("Extraer los audios a:") + f"\n{target}\n\n" + tr("Espacio libre en ese disco: {mb} MB", mb=f"{free:,.0f}"), parent=self)
-        only = box.addButton(tr("Solo voces ({n} audios, {mb} MB)", n=len(voices), mb=f"{mb(voices):,.0f}"), QMessageBox.AcceptRole) if voices else None
-        everything = box.addButton(tr("Todo el audio ({n}, {mb} MB)", n=len(items), mb=f"{mb(items):,.0f}"), QMessageBox.AcceptRole)
+        text = tr("Extraer los audios a:") + f"\n{target}\n\n" + tr("Espacio libre en ese disco: {mb} MB", mb=f"{free:,.0f}")
+        if any(isinstance(i, vgm.Item) for i in items):
+            text += "\n\n" + tr("Los MB son lo que ocupan en el juego: en WAV ocupan más (hasta 10 veces si están comprimidos).")
+        box = QMessageBox(QMessageBox.Question, "Revoz", text, parent=self)
+        only = box.addButton(tr("Solo voces ({n} audios, {mb} MB)", n=amount(voices), mb=f"{mb(voices):,.0f}"), QMessageBox.AcceptRole) if voices else None
+        everything = box.addButton(tr("Todo el audio ({n}, {mb} MB)", n=amount(items), mb=f"{mb(items):,.0f}"), QMessageBox.AcceptRole)
+        other = box.addButton(tr("Elegir otra carpeta…"), QMessageBox.ActionRole)
         box.addButton(tr("Cancelar"), QMessageBox.RejectRole)
         box.exec()
+        if box.clickedButton() is other:
+            if self._choose_extract_dir(target):
+                self._extract()  # vuelve a preguntar, ya con la carpeta nueva
+            return
         chosen = voices if box.clickedButton() is only else items if box.clickedButton() is everything else None
         if not chosen:
             return
@@ -498,13 +553,25 @@ class GamePage(QWidget):
                 raise Stop
             bus.extract_progress.emit(done, total)
 
-        game_path = self.game.path
+        packs = [i for i in chosen if isinstance(i, valve.Item)]
+        banks = [i for i in chosen if isinstance(i, vgm.Item)]
+        packed = [i for i in chosen if isinstance(i, embedded.Item)]
+        unity_files = [i for i in chosen if isinstance(i, unity.Item)]
+        paks = [i for i in chosen if isinstance(i, archives.Item)]
 
         def work() -> None:
             try:
-                result = valve.extract(game_path, chosen, progress=progress)
+                done1, failed1 = valve.extract(game_path, packs, progress=progress) if packs else (0, [])
+                done2, failed2 = vgm.extract(game_path, banks, progress=lambda n, total: progress(len(packs) + n, len(chosen))) if banks else (0, [])
+                offset = len(packs) + len(banks)
+                done3, failed3 = embedded.extract(game_path, packed, progress=lambda n, total: progress(offset + n, len(chosen))) if packed else (0, [])
+                offset += len(packed)
+                done4, failed4 = unity.extract(game_path, unity_files, progress=lambda n, total: progress(offset + n, len(chosen))) if unity_files else (0, [])
+                offset += len(unity_files)
+                done5, failed5 = archives.extract(game_path, paks, progress=lambda n, total: progress(offset + n, len(chosen))) if paks else (0, [])
+                result = (done1 + done2 + done3 + done4 + done5, failed1 + failed2 + failed3 + failed4 + failed5)
             except Stop:
-                result = (len(valve.load_map(game_path / valve.FOLDER)), [])
+                result = (len(valve.load_map(valve.extract_dir(game_path))), [])
             except Exception as e:
                 result = e
             try:
@@ -533,6 +600,85 @@ class GamePage(QWidget):
         bus.extracted.connect(done)
         threading.Thread(target=work, daemon=True).start()
 
+    def _choose_extract_dir(self, current: Path) -> bool:
+        """Otra carpeta para los audios extraídos de este juego (ej. otro disco). Si ya había audios extraídos, se
+        mueven ahí. Elegir la carpeta del juego vuelve a <juego>/Revoz. True si cambió."""
+        from PySide6.QtWidgets import QFileDialog
+
+        folder = QFileDialog.getExistingDirectory(self, tr("Carpeta para los audios extraídos"), str(current.parent))
+        if not folder:
+            return False
+        game_path = self.game.path
+        chosen = Path(folder)
+        if os.path.normcase(str(chosen)) == os.path.normcase(str(game_path)):
+            new = game_path / valve.FOLDER
+        else:
+            new = chosen / ("Revoz - " + (re.sub(r'[<>:"/\\|?*]', "_", self.game.name).strip(" .") or "juego"))
+        if os.path.normcase(str(new)) == os.path.normcase(str(current)):
+            return False
+        if current.is_dir() and any(current.iterdir()):
+            answer = QMessageBox.question(
+                self, "Revoz",
+                tr("Los audios ya extraídos se van a mover a:") + f"\n{new}\n\n" + tr("Puede tardar si son muchos. ¿Seguir?"),
+            )  # fmt: skip
+            if answer != QMessageBox.Yes:
+                return False
+            if new.exists() and any(new.iterdir()):
+                QMessageBox.warning(self, "Revoz", tr("Esa carpeta ya tiene archivos: elegí una vacía."))
+                return False
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                new.parent.mkdir(parents=True, exist_ok=True)
+                if new.exists():
+                    new.rmdir()
+                shutil.move(str(current), str(new))  # ponytail: sin barra de progreso; agregar una si mueven muchos GB
+            except OSError as e:
+                QMessageBox.warning(self, "Revoz", tr("No se pudieron mover los audios:") + f"\n\n{e}")
+                return False
+            finally:
+                QApplication.restoreOverrideCursor()
+        valve.set_extract_dir(game_path, new)
+        return True
+
+    def _pick_other_language(self, index: int) -> None:
+        """"Otro idioma o acento…": se escribe libre (ej. "español chileno", "wolof", "inglés con acento escocés")."""
+        from PySide6.QtWidgets import QInputDialog
+
+        if self.language.itemData(index) != "other":
+            self._last_language = index
+            return
+        text, ok = QInputDialog.getText(
+            self, "Revoz",
+            tr("Escribí el idioma o el acento, como se lo dirías a una persona:") + "\n"
+            + tr("Ej.: español chileno, wolof, inglés con acento escocés. Lo entienden las IA de lenguaje (no DeepL ni Google)."),
+        )  # fmt: skip
+        if not ok or not text.strip():
+            self.language.setCurrentIndex(self._last_language)
+            return
+        code = providers.CUSTOM + text.strip()
+        found = self.language.findData(code)
+        if found < 0:
+            found = self.language.count() - 1  # antes de "Otro idioma o acento…"
+            self.language.insertItem(found, text.strip(), code)
+        self.language.setCurrentIndex(found)
+        self._last_language = found
+
+    def _show_local_languages(self) -> None:
+        """Sin datos de Steam: los idiomas de voces que trae el juego según el nombre de sus archivos."""
+        code = (self.language.currentData() or "").split("-")[0]
+        if not self._local_langs:
+            self.official_label.clear()
+            return
+        names = {c: tr(n) for c, n in providers.TARGET_LANGUAGES if "-" not in c}  # "spa" suele ser español de España
+        found = ", ".join(names.get(c, c) for c in sorted(self._local_langs))
+        if code in self._local_langs:
+            file = self._local_langs[code].rsplit("/", 1)[-1]
+            self.official_label.setStyleSheet("color: #3fb950;")
+            self.official_label.setText(tr("El juego ya trae voces en {lang} ({file}). Si querés otro idioma, acento o voz, Revoz lo traduce igual.", lang=names.get(code, code), file=file))
+        else:
+            self.official_label.setStyleSheet("")
+            self.official_label.setText(tr("Voces que trae el juego: {langs}.", langs=found))
+
     def _ask_official(self, appid: str) -> None:
         """Pregunta a la tienda de Steam qué idiomas oficiales tiene el juego (en segundo plano)."""
         bus = self.bus
@@ -555,12 +701,12 @@ class GamePage(QWidget):
 
     def _show_official(self) -> None:
         if not self._official:
-            self.official_label.clear()
+            self._show_local_languages()
             return
         lang = self.language.currentText()
         state, other = official.check(self._official, self.language.currentData())
         if state == official.AUDIO:
-            color, text = "#3fb950", tr("✓ Este juego ya tiene voces oficiales en {lang}. Activalas en Steam: Propiedades → Idioma. No hace falta traducirlo.", lang=lang)
+            color, text = "#3fb950", tr("El juego ya tiene voces oficiales en {lang} (Steam: Propiedades → Idioma). Si querés otro acento o voz, Revoz lo traduce igual.", lang=lang)
         elif state == official.OTHER_REGION:
             # el nombre como figura en Revoz ("Español (España)") si lo tenemos; si no, el de Steam
             other = next((tr(n) for c, n in providers.TARGET_LANGUAGES if official.STEAM_NAMES.get(c, [""])[0] == other), other)
@@ -691,14 +837,21 @@ class MainWindow(QMainWindow):
         # Un solo hilo de análisis, en orden: no saturar el disco escaneando todo en paralelo.
         self.scan_queue: queue.Queue[Game] = queue.Queue()
         self.pending = 0
-        threading.Thread(target=self._scan_worker, daemon=True).start()
+        self._scan_lock = threading.Lock()
+        self._scan_jobs: dict[str, dict] = {}  # carpeta -> análisis (hecho o en curso) de esta sesión
+        for _ in range(SCAN_WORKERS):  # varios a la vez: un juego enorme no frena a los demás
+            threading.Thread(target=self._scan_worker, daemon=True).start()
 
         self.games: dict[str, Game] = {}  # appid -> versión (cada tienda es una versión)
         self.groups: dict[str, list[Game]] = {}  # nombre normalizado -> versiones del mismo juego
         self.group_of: dict[str, str] = {}  # appid -> nombre normalizado
         self.items: dict[str, QListWidgetItem] = {}  # nombre normalizado -> carátula
+        self._add_default_folders()
         for g in stores.all_games(MANUAL_FILE, self._library_folders()):
             self._add_item(g)
+        self.bus.cover_ready.connect(self._on_cover)
+        self.bus.icon_cover.connect(self._make_icon_cover)
+        self._fetch_covers(list(self.games.values()))
 
         self.header = QLabel()
         self.header.setStyleSheet("font-size: 14pt; font-weight: bold; padding: 8px;")
@@ -799,6 +952,8 @@ class MainWindow(QMainWindow):
     # --- biblioteca ---
 
     def _add_item(self, g: Game) -> None:
+        if g.cover is None and covers.file_for(COVERS_DIR, g.appid).is_file():  # carátula bajada antes
+            g = dataclasses.replace(g, cover=covers.file_for(COVERS_DIR, g.appid))
         key = stores.group_key(g.name)
         self.games[g.appid] = g
         self.group_of[g.appid] = key
@@ -811,10 +966,89 @@ class MainWindow(QMainWindow):
             self.grid.addItem(item)
             self.items[key] = item
         cached = self.cache.get(g.appid)
-        if cached and cached["buildid"] == g.buildid and "formats" in cached["result"]:  # análisis viejo sin formatos: rehacer
-            self._set_status(g.appid, cached["result"]["status"])
+        if cached and cached["buildid"] == g.buildid and cached["result"].get("version") == scan.SCAN_VERSION:  # si no, rehacer
+            self._set_status(g.appid, scan.status_of(cached["result"]["formats"]))  # con las reglas de esta versión
         else:  # nunca analizado o la tienda lo actualizó
             self._queue_scan(g)
+
+    def _fetch_covers(self, games: list[Game]) -> None:
+        """En segundo plano: carátula de Steam para los juegos que no tienen (agregados a mano o de carpetas)."""
+        todo = [g for g in games if g.cover is None and g.store != "Steam" and not covers.file_for(COVERS_DIR, g.appid).is_file()]
+        if not todo:
+            return
+        bus = self.bus
+
+        def work() -> None:
+            for g in todo:
+                if self._closing:
+                    return
+                dst = covers.file_for(COVERS_DIR, g.appid)
+                exe = stores.main_exe(g.path)  # el .exe del juego, aunque se haya agregado por carpeta
+                names = [g.name]
+                product = stores.product_name(exe) if exe else ""
+                if product and stores.group_key(product) != stores.group_key(g.name):
+                    names.append(product)  # el nombre que trae el .exe ("Assassin's Creed")
+                found = False
+                for name in names:
+                    try:
+                        if covers.fetch(name, dst):
+                            bus.cover_ready.emit(g.appid, str(dst))
+                            found = True
+                            break
+                    except Exception:  # sin internet o respuesta rara: se usa el ícono del juego
+                        log.warning("No se pudo bajar la carátula de %s", name, exc_info=True)
+                if found:
+                    continue
+                if exe:
+                    bus.icon_cover.emit(g.appid, str(exe))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _make_icon_cover(self, appid: str, exe: str) -> None:
+        """Carátula con el ícono del .exe y el nombre del juego, para los que Steam no tiene."""
+        from PySide6.QtWidgets import QFileIconProvider
+
+        if appid not in self.games:
+            return
+        icon = QFileIconProvider().icon(QFileInfo(exe)).pixmap(256, 256)
+        if icon.isNull():
+            return
+        w, h = 300, 450
+        img = QPixmap(w, h)
+        img.fill(QColor("#2a2d34"))
+        p = QPainter(img)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        side = 160  # aunque el .exe traiga un ícono chico, se ve a buen tamaño
+        p.drawPixmap(QRectF((w - side) / 2, 90, side, side).toRect(), icon)
+        f = QFont()
+        f.setBold(True)
+        f.setPixelSize(26)
+        p.setFont(f)
+        p.setPen(QColor("#e6e6e6"))
+        p.drawText(QRectF(16, 280, w - 32, 140), Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, self.games[appid].name)
+        p.end()
+        dst = covers.file_for(COVERS_DIR, appid)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if img.save(str(dst), "JPG", 92):
+            self._on_cover(appid, str(dst))
+
+    def _on_cover(self, appid: str, file: str) -> None:
+        if appid not in self.games:
+            return
+        g = dataclasses.replace(self.games[appid], cover=Path(file))
+        self.games[appid] = g
+        key = self.group_of[appid]
+        self.groups[key] = [g if v.appid == appid else v for v in self.groups[key]]
+        self._refresh_item(key)
+
+    def _add_default_folders(self) -> None:
+        """Carpetas como C:\\Games o D:\\Juegos se agregan solas (si el usuario no las sacó antes)."""
+        folders = self.profile.setdefault("library_folders", [])
+        ignored = self.profile.get("ignored_folders", [])
+        new = [str(p) for p in stores.default_folders() if str(p) not in folders and str(p) not in ignored]
+        if new:
+            folders.extend(new)
+            _save_json(PROFILE_FILE, self.profile)
 
     def _shown(self, appid: str) -> str:
         """Estado a mostrar de una versión: un plugin la vuelve compatible."""
@@ -890,6 +1124,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Revoz", tr("Ese juego ya está en la biblioteca."))
             return
         self._add_item(game)
+        self._fetch_covers([game])
         self._update_header()
         self.grid.scrollToItem(self.items[self.group_of[game.appid]])
 
@@ -1031,9 +1266,9 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
-        self.plugin_table = QTableWidget(0, 7)
+        self.plugin_table = QTableWidget(0, 8)
         self.plugin_table.setHorizontalHeaderLabels(
-            [tr("Carpeta"), tr("Nombre"), tr("Versión"), tr("Autor"), tr("Tipo"), tr("Estado"), ""]
+            [tr("Carpeta"), tr("Nombre"), tr("Versión"), tr("Autor"), tr("Tipo"), tr("Estado"), "", ""]
         )
         header = self.plugin_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -1047,7 +1282,6 @@ class MainWindow(QMainWindow):
         for text, slot in (
             (tr("Agregar desde .zip"), self._add_plugin_zip),
             (tr("Agregar carpeta"), self._add_plugin_folder),
-            (tr("Quitar"), self._remove_plugin),
             (tr("Recargar"), self._reload_plugins),
             (tr("Abrir carpeta"), self._open_plugin_dir),
         ):
@@ -1086,6 +1320,10 @@ class MainWindow(QMainWindow):
             toggle.setToolTip(tr("Activar o desactivar este plugin sin borrarlo"))
             toggle.clicked.connect(lambda _=False, f=folder: self._toggle_plugin(f))
             self.plugin_table.setCellWidget(r, 6, toggle)
+            remove = QPushButton(tr("Quitar"))
+            remove.setToolTip(tr("Borra este plugin (la carpeta va a la papelera de reciclaje)"))
+            remove.clicked.connect(lambda _=False, f=folder: self._remove_plugin(f))
+            self.plugin_table.setCellWidget(r, 7, remove)
         self.plugin_table.resizeRowsToContents()
 
     def _toggle_plugin(self, folder: str) -> None:
@@ -1130,12 +1368,7 @@ class MainWindow(QMainWindow):
     def _add_plugin_folder(self) -> None:
         self._install_plugin(QFileDialog.getExistingDirectory(self, tr("Elegí la carpeta del plugin")))
 
-    def _remove_plugin(self) -> None:
-        rows = self.plugin_table.selectionModel().selectedRows()
-        if not rows:
-            self.statusBar().showMessage(tr("Elegí un plugin de la lista para quitarlo"))
-            return
-        folder = self.plugin_rows[rows[0].row()][0]
+    def _remove_plugin(self, folder: str) -> None:
         path = PLUGIN_DIR / folder
         answer = QMessageBox.question(
             self, "Revoz", tr("¿Quitar el plugin '{name}'?", name=folder) + "\n\n" + tr("La carpeta se manda a la papelera de reciclaje.")
@@ -1145,6 +1378,8 @@ class MainWindow(QMainWindow):
         if not QFile.moveToTrash(str(path)):
             QMessageBox.warning(self, "Revoz", tr("No se pudo mandar a la papelera:") + f"\n{path}")
             return
+        self.disabled.discard(folder)
+        _save_json(DISABLED_FILE, {"disabled": sorted(self.disabled)})
         self._reload_plugins()
 
     def _reload_plugins(self) -> None:
@@ -1156,12 +1391,23 @@ class MainWindow(QMainWindow):
 
     def _create_template(self, kind: str) -> None:
         """Crea un plugin de tema o de idioma dentro de la carpeta de plugins, listo para editar."""
-        base = "mi_tema" if kind == plugins.THEME else "mi_idioma"
+        from PySide6.QtWidgets import QInputDialog
+
+        default = "mi_tema" if kind == plugins.THEME else "mi_idioma"
+        what = tr("tema") if kind == plugins.THEME else tr("idioma")
+        name, ok = QInputDialog.getText(
+            self, "Revoz",
+            tr("Nombre de la carpeta del nuevo {what}:", what=what) + "\n"
+            + tr("Se crea en la carpeta de plugins; si no te sirve, la quitás con el botón Quitar."),
+            text=default,
+        )  # fmt: skip
+        base = re.sub(r"[^\w\-]+", "_", name.strip()).strip("_")
+        if not ok or not base:
+            return
         folder = PLUGIN_DIR / base
-        n = 2
-        while folder.exists():
-            folder = PLUGIN_DIR / f"{base}_{n}"
-            n += 1
+        if folder.exists():
+            QMessageBox.warning(self, "Revoz", tr("Ya hay un plugin con ese nombre."))
+            return
         try:
             if kind == plugins.THEME:
                 file = themes.write_template(folder, self._theme)
@@ -1194,18 +1440,47 @@ class MainWindow(QMainWindow):
         while True:
             game = self.scan_queue.get()
             if game is None or self._closing:  # la ventana se cerró o se rearmó
+                self.scan_queue.put(None)  # que también terminen los otros hilos
                 return
             try:
                 self.bus.started.emit(game.appid)
                 try:
-                    result = scan.scan_dir(game.path)
+                    result = self._scan_shared(game.path)
                 except Exception:
+                    log.exception("Falló el análisis de %s (%s)", game.name, game.path)
                     result = ScanResult("red", {}, 0)
                 if self._closing:
                     return
                 self.bus.scanned.emit(game.appid, result)
             except RuntimeError:  # la ventana ya no existe
                 return
+
+    def _scan_shared(self, path: Path) -> ScanResult:
+        """Si varios juegos están en la misma carpeta (versiones de tiendas distintas, Half-Life y Counter-Strike),
+        se analiza una sola vez y todos usan el mismo resultado."""
+        key = os.path.normcase(str(path))
+        with self._scan_lock:
+            job = self._scan_jobs.get(key)
+            mine = job is None
+            if mine:
+                job = self._scan_jobs[key] = {"done": threading.Event(), "result": None}
+        if mine:
+            try:
+                job["result"] = scan.scan_dir(path)
+            finally:
+                job["done"].set()
+        job["done"].wait()
+        if job["result"] is None:
+            raise RuntimeError("Falló el análisis de la carpeta")
+        return job["result"]
+
+    def _forget_scan(self, path: Path | None = None) -> None:
+        """Para volver a analizar de verdad (después de extraer, o "Volver a analizar todo")."""
+        with self._scan_lock:
+            if path is None:
+                self._scan_jobs.clear()
+            else:
+                self._scan_jobs.pop(os.path.normcase(str(path)), None)
 
     def _show_progress(self) -> None:
         if not hasattr(self, "stack"):  # todavía armando la ventana
@@ -1258,6 +1533,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("Esa versión todavía se está analizando"))
             return
         result = ScanResult(**self.cache[appid]["result"])
+        result.status = scan.status_of(result.formats)
         plugin = self.game_plugins.get(appid, (None, None))[0]
         page = GamePage(
             self.games[appid],
@@ -1322,6 +1598,7 @@ class MainWindow(QMainWindow):
         }
 
     def _rescan_all(self) -> None:
+        self._forget_scan()
         for g in self.games.values():
             if self.status.get(g.appid) not in ("pending", "scanning"):
                 self._queue_scan(g)
@@ -1412,6 +1689,7 @@ class MainWindow(QMainWindow):
         for appid, g in found.items():
             if appid not in self.games:
                 self._add_item(g)
+                self._fetch_covers([g])
         self._update_header()
         self._apply_library_filter()
         if self.pages.currentIndex() == 2:
@@ -1421,6 +1699,7 @@ class MainWindow(QMainWindow):
         game = self.games[appid]
         file = PROJECTS_DIR / (re.sub(r"[^\w.-]", "_", appid) + ".json")
         project = pj.load(file)
+        plugin_now = self.game_plugins.get(appid, (None, None))[1]
         if project is None:  # primera vez: armar la lista de líneas de voz
             plugin = self.game_plugins.get(appid, (None, None))[1]
             QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1437,13 +1716,18 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "Revoz", tr("No se encontraron líneas de voz sueltas en este juego."))
                 return
             project = pj.Project(appid, game.name, lines=lines)
+            if plugin_now is None:
+                pj.add_new_lines(project, game.path)  # los extraídos, si están en otra carpeta
+        elif plugin_now is None:  # audios extraídos después de crear el proyecto (o que cambiaron de carpeta)
+            added = pj.add_new_lines(project, game.path)
+            if added:
+                self.statusBar().showMessage(tr("Se sumaron {n} audios nuevos al proyecto.", n=added), 8000)
         project.language, project.provider, project.target = language, provider, code
         try:
             pj.save(file, project)
         except OSError as e:
             QMessageBox.critical(self, "Revoz", tr("No se pudo crear el proyecto:") + f"\n\n{e}")
             return
-        self.statusBar().clearMessage()
 
         def back() -> None:
             page = self.stack.currentWidget()
@@ -1487,7 +1771,7 @@ class MainWindow(QMainWindow):
     def _tts(self) -> dict:
         if getattr(self, "_tts_providers", None) is None:
             self._tts_providers = {
-                p.name: p for p in (tts.WindowsVoices(), tts.Piper(DATA_DIR / "piper"), tts.ElevenLabsVoices())
+                p.name: p for p in (tts.WindowsVoices(), tts.Piper(DATA_DIR / "piper"), tts.ElevenLabsVoices(), tts.OpenAIVoices())
             }
         return self._tts_providers
 
@@ -1499,6 +1783,7 @@ class MainWindow(QMainWindow):
     def _rescan(self, appid: str) -> None:
         """Vuelve a analizar un juego (ej. después de extraer audios) y reabre su página al terminar."""
         self.open_when_ready = appid
+        self._forget_scan(self.games[appid].path)
         self._queue_scan(self.games[appid])
         self.statusBar().showMessage(tr("Volviendo a analizar el juego…"))
 
@@ -1538,6 +1823,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Revoz", tr("No se pudo agregar la carpeta:") + "\n\n" + tr(str(e)))
             return
         self._add_item(game)
+        self._fetch_covers([game])
         self._update_header()
         self._switch_version(game.appid)  # queda elegida; se abre cuando termine de analizarse
         self._back()

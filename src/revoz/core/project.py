@@ -42,6 +42,7 @@ class Line:
     dub_path: str = ""  # audio con la voz traducida
     dub_key: str = ""  # con qué texto y voz se generó (si cambia, se vuelve a generar)
     dub_fits: bool | None = None  # False si ni acelerando entra en el tiempo del original
+    instructions: str = ""  # indicaciones del usuario para la IA en esta línea (acento, tono, estilo…)
 
 
 def parse_time(text: str) -> float | None:
@@ -101,6 +102,8 @@ class Project:
     natural_length: bool = False  # True = no acelerar la voz aunque dure más que el original
     pronunciations: dict[str, str] = field(default_factory=dict)  # palabra -> cómo tiene que decirla la voz
     export_audio_dir: str = ""  # carpeta donde copiar los audios traducidos al terminar
+    backup_dir: str = ""  # dónde van las copias de los originales al instalar ("" = en la carpeta de datos de Revoz)
+    installed_without_copy: bool = False  # se instaló pisando los originales, sin copia
 
 
 # Carpetas que no dicen quién habla (para adivinar el personaje por la ruta del archivo)
@@ -135,6 +138,34 @@ def build_lines(game_path: Path, plugin=None) -> list[Line]:
                 rel = p.relative_to(game_path).as_posix()
                 lines.append(Line(rel, str(p), audio.duration(p), character=guess_character(rel)))
     return sorted(lines, key=lambda line: line.id.lower())
+
+
+def add_new_lines(project: Project, game_path: Path) -> int:
+    """Suma al proyecto los audios extraídos que todavía no tiene (de una extracción hecha después de crearlo) y,
+    si la carpeta de extracción cambió de lugar, corrige dónde está cada uno. Las líneas extraídas se llaman
+    "Revoz/…" estén donde estén. El texto y las traducciones no se tocan. Devuelve cuántas sumó."""
+    from revoz.core import valve
+
+    base = valve.extract_dir(game_path)
+    if not base.is_dir():
+        return 0
+    for line in project.lines:  # la carpeta pudo cambiar de lugar
+        if line.id.startswith(valve.FOLDER + "/"):
+            line.path = str(base / line.id[len(valve.FOLDER) + 1 :])
+    have = {line.id for line in project.lines}
+    new = []
+    for dirpath, _, names in os.walk(base, onerror=lambda e: None):
+        for n in names:
+            p = Path(dirpath, n)
+            rel = f"{valve.FOLDER}/{p.relative_to(base).as_posix()}"
+            if rel in have:
+                continue
+            hit = scan.identify(p)
+            if hit and hit[0] in SINGLE_LINE_FORMATS:
+                new.append(Line(rel, str(p), audio.duration(p), character=guess_character(rel)))
+    if new:
+        project.lines = sorted(project.lines + new, key=lambda line: line.id.lower())
+    return len(new)
 
 
 def update(line: Line, field_name: str, value: str) -> None:

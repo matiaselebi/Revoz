@@ -8,6 +8,7 @@ Más de 1.35x ya suena apurado, así que hasta ahí se ajusta; si igual no entra
 from __future__ import annotations
 
 import os
+from fractions import Fraction
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,6 +83,8 @@ def encode_like(src: Path, original: Path, dst: Path) -> None:
 def _transcode(src: Path, dst: Path, container: str, encoder: str, rate: int, layout: str, fmt: str, tempo: float = 1.0) -> None:
     import av
 
+    if encoder == "vorbis" and layout in ("mono", "1 channels"):  # el Vorbis de FFmpeg solo escribe en estéreo
+        layout = "stereo"
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".tmp" + dst.suffix)
     with av.open(str(src)) as inp, av.open(str(tmp), "w", format=container) as out:
@@ -103,8 +106,14 @@ def _transcode(src: Path, dst: Path, container: str, encoder: str, rate: int, la
         graph.configure()
         fifo = av.audio.fifo.AudioFifo()  # algunos códecs (mp3, vorbis) piden bloques de un tamaño exacto
 
+        written = 0
+
         def write(frame) -> None:
-            frame.pts = None
+            nonlocal written
+            # tiempos contados en muestras: sin esto el Ogg queda con posiciones (granules) que dicen menos duración
+            frame.pts = written
+            frame.time_base = Fraction(1, rate)
+            written += frame.samples
             for packet in ostream.encode(frame):
                 out.mux(packet)
 

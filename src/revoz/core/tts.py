@@ -49,11 +49,13 @@ class Job:
     voice_id: str
     out: Path
     speed: float = 1.0  # 1 = normal; > 1 más rápido
+    instructions: str = ""  # cómo decirlo: acento, emoción ("con acento cordobés, enojado")
 
 
 class TTSProvider:
     name = ""
     needs_key = False
+    uses_instructions = False  # si entiende las indicaciones de cada pista (las demás voces las ignoran)
 
     def voices(self, key: str = "") -> list[Voice]:
         raise NotImplementedError
@@ -70,6 +72,8 @@ def split_key(voice_key: str) -> tuple[str, str]:
 
 def matches_language(voice_lang: str, target: str) -> bool:
     """es-MX sirve para es-419 y es; es-ES sirve para es."""
+    if target.startswith("custom:"):
+        return True  # idioma escrito a mano: se muestran todas las voces y elige el usuario
     v, t = voice_lang.lower().replace("_", "-"), target.lower()
     if v.split("-")[0] != t.split("-")[0]:
         return False
@@ -259,7 +263,9 @@ class Piper(TTSProvider):
 class ElevenLabsVoices(TTSProvider):
     name = "ElevenLabs"
     needs_key = True
+    uses_instructions = True
     MODEL = "eleven_multilingual_v2"
+    MODEL_TAGS = "eleven_v3"  # entiende etiquetas entre corchetes: [acento cordobés], [enojado], [susurrando]
     RATE = 24000
 
     def voices(self, key: str = "") -> list[Voice]:
@@ -273,14 +279,51 @@ class ElevenLabsVoices(TTSProvider):
     def synthesize(self, jobs: list[Job], key: str = "") -> None:
         for j in jobs:
             url = f"https://api.elevenlabs.io/v1/text-to-speech/{urllib.request.quote(j.voice_id)}?output_format=pcm_{self.RATE}"
-            body = {"text": j.text, "model_id": self.MODEL, "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": j.speed}}
-            pcm = post_bytes(url, {"xi-api-key": key}, body)
-            j.out.parent.mkdir(parents=True, exist_ok=True)
-            with wave.open(str(j.out), "wb") as w:  # ElevenLabs manda PCM crudo: se le pone cabecera WAV
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(self.RATE)
-                w.writeframes(pcm)
+            text = f"[{j.instructions.strip(' []')}] {j.text}" if j.instructions.strip() else j.text
+            model = self.MODEL_TAGS if j.instructions.strip() else self.MODEL
+            body = {"text": text, "model_id": model, "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": j.speed}}
+            _write_pcm(j.out, post_bytes(url, {"xi-api-key": key}, body), self.RATE)
+
+
+# --- OpenAI ---
+
+
+class OpenAIVoices(TTSProvider):
+    """Voces de OpenAI (gpt-4o-mini-tts): hablan muchos idiomas y siguen indicaciones de acento, tono y emoción.
+    Usa la misma clave que OpenAI para traducir."""
+
+    name = "OpenAI"
+    needs_key = True
+    uses_instructions = True
+    MODEL = "gpt-4o-mini-tts"
+    RATE = 24000  # "pcm": 24 kHz, 16 bits, mono
+    VOICES = {
+        "alloy": "", "ash": "male", "ballad": "male", "coral": "female", "echo": "male", "fable": "male",
+        "nova": "female", "onyx": "male", "sage": "female", "shimmer": "female", "verse": "male",
+    }  # fmt: skip
+
+    def voices(self, key: str = "") -> list[Voice]:
+        return [Voice(self.name, v, v.capitalize(), "multi", gender) for v, gender in self.VOICES.items()]
+
+    def synthesize(self, jobs: list[Job], key: str = "") -> None:
+        for j in jobs:
+            how = j.instructions.strip()
+            if abs(j.speed - 1) > 0.02:  # este modelo no toma "speed": se le pide en las indicaciones
+                how = f"{how}. Speak about {round((j.speed - 1) * 100)}% faster than normal.".lstrip(". ")
+            body = {"model": self.MODEL, "voice": j.voice_id, "input": j.text, "response_format": "pcm"}
+            if how:
+                body["instructions"] = how
+            _write_pcm(j.out, post_bytes("https://api.openai.com/v1/audio/speech", {"Authorization": f"Bearer {key}"}, body), self.RATE)
+
+
+def _write_pcm(out: Path, pcm: bytes, rate: int) -> None:
+    """PCM crudo (16 bits, mono) a WAV."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
 
 
 def post_bytes(url: str, headers: dict[str, str], body: object, timeout: float = 180) -> bytes:

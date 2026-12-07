@@ -20,6 +20,46 @@ from revoz.core import vpk
 
 FOLDER = "Revoz"  # dentro de la carpeta del juego
 MAP_FILE = "revoz_extraido.json"
+
+
+def _folders_file() -> Path | None:
+    import os
+
+    return Path(os.environ["APPDATA"]) / "Revoz" / "extract_folders.json" if os.environ.get("APPDATA") else None
+
+
+def _load_folders() -> dict[str, str]:
+    file = _folders_file()
+    try:
+        return json.loads(file.read_text("utf-8")) if file else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _key(game_path: Path) -> str:
+    import os
+
+    return os.path.normcase(str(game_path))
+
+
+def extract_dir(game_path: Path) -> Path:
+    """Dónde van los audios extraídos de este juego: <juego>/Revoz, u otra carpeta que eligió el usuario
+    (por ejemplo, si el disco del juego está lleno). Las líneas igual se llaman "Revoz/…" en el proyecto."""
+    chosen = _load_folders().get(_key(game_path))
+    return Path(chosen) if chosen else game_path / FOLDER
+
+
+def set_extract_dir(game_path: Path, folder: Path | None) -> None:
+    """Guarda la carpeta elegida para este juego (None: volver a <juego>/Revoz)."""
+    folders = _load_folders()
+    if folder is None or Path(folder) == game_path / FOLDER:
+        folders.pop(_key(game_path), None)
+    else:
+        folders[_key(game_path)] = str(folder)
+    file = _folders_file()
+    if file:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(folders, ensure_ascii=False, indent=1), "utf-8")
 AUDIO_EXT = (".wav", ".mp3", ".vsnd_c")
 VOICE_HINTS = ("/vo/", "/vo_", "voice", "dialog", "speech", "/npc/")
 
@@ -101,16 +141,16 @@ def install_target(game_path: Path, item: Item) -> str:
     return f"{mod}/custom/revoz/{item.inner}"
 
 
-def extracted_path(game_path: Path, item: Item, suffix: str) -> Path:
+def extracted_path(game_path: Path, item: Item, suffix: str, base: Path | None = None) -> Path:
     pack = item.vpk.parent.relative_to(game_path) / item.vpk.name[: -len("_dir.vpk")]
     inner = Path(item.inner)
-    return game_path / FOLDER / pack / inner.with_suffix(suffix)
+    return (base or extract_dir(game_path)) / pack / inner.with_suffix(suffix)
 
 
 def extract(game_path: Path, items: list[Item], out_dir: Path | None = None, progress=None) -> tuple[int, list[tuple[str, str]]]:
     """Extrae los audios a <juego>/Revoz/… (o a out_dir) y anota de dónde salió cada uno.
     Devuelve (extraídos, [(archivo, motivo del error)])."""
-    base = out_dir or game_path / FOLDER
+    base = out_dir or extract_dir(game_path)
     mapping = load_map(base)
     indexes: dict[Path, tuple[dict, int]] = {}
     failed: list[tuple[str, str]] = []
@@ -132,9 +172,7 @@ def _extract_all(game_path, items, out_dir, base, mapping, indexes, failed, prog
             suffix = Path(item.inner).suffix
             if suffix == ".vsnd_c":
                 data, suffix = decode_vsnd(data)
-            dst = extracted_path(game_path, item, suffix)
-            if out_dir:
-                dst = out_dir / dst.relative_to(game_path / FOLDER)
+            dst = extracted_path(game_path, item, suffix, base)
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
             mapping[dst.relative_to(base).as_posix()] = {
@@ -157,9 +195,40 @@ def load_map(base: Path) -> dict:
 
 def targets(game_path: Path) -> dict[str, Path | None]:
     """Para cada audio extraído (por su ruta dentro del juego): dónde se instala, o None si todavía no se puede."""
-    base = game_path / FOLDER
+    base = extract_dir(game_path)
     out = {}
+    from revoz.core.embedded import Patch
+
     for rel, info in load_map(base).items():
         key = f"{FOLDER}/{rel}"
-        out[key] = game_path / info["target"] if info.get("target") else None
+        if info.get("target") == "patch":  # dentro de un paquete del juego, en el mismo lugar
+            out[key] = Patch(game_path / info["source"], info["offset"], info["size"])
+        elif info.get("target") == "gm":  # un audio dentro de audiogroupN.dat de GameMaker
+            from revoz.core.archives import GmEntry
+
+            out[key] = GmEntry(game_path / info["container"], info["index"])
+        elif info.get("target") == "forge":  # una voz dentro de un .forge de Assassin's Creed 1
+            from revoz.core.archives import ForgeEntry
+
+            out[key] = ForgeEntry(game_path / info["container"], info["index"])
+        elif info.get("target") == "godot":  # un archivo dentro de un .pck de Godot
+            from revoz.core.archives import GodotEntry
+
+            out[key] = GodotEntry(game_path / info["container"], info["index"])
+        elif info.get("target") == "afs":  # un archivo dentro de un paquete AFS de CRI
+            from revoz.core.archives import AfsEntry
+
+            out[key] = AfsEntry(game_path / info["container"], info["index"])
+        elif info.get("target") == "zip":  # dentro del paquete extra de id Tech (zzz_revoz.pk3)
+            from revoz.core.archives import ZipEntry
+
+            out[key] = ZipEntry(game_path / info["container"], info["inner"])
+        elif info.get("target") == "unity":  # un AudioClip dentro de un archivo de Unity
+            from revoz.core.unity import Clip
+
+            out[key] = Clip(game_path / info["source"], info["path_id"])
+        elif info.get("target") == "patch-pcm16":  # muestras dentro de un banco FMOD sin comprimir
+            out[key] = Patch(game_path / info["source"], info["offset"], info["size"], "pcm16", info["channels"], info["rate"])
+        else:
+            out[key] = game_path / info["target"] if info.get("target") else None
     return out

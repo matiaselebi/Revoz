@@ -100,6 +100,9 @@ def _write_manual(file: Path, entries: list[dict]) -> None:
     file.write_text(json.dumps(entries, indent=1, ensure_ascii=False), "utf-8")
 
 
+_EXE_SUBFOLDERS = {"bin", "bin32", "bin64", "binaries", "win32", "win64", "x64", "x86", "system", "system32"}
+
+
 def list_manual(file: Path) -> list[Game]:
     games = []
     for d in _read_manual(file):
@@ -113,6 +116,8 @@ def add_manual(file: Path, path: Path, name: str | None = None) -> Game:
     """Agrega un juego por su carpeta o por su .exe (se usa la carpeta del .exe)."""
     if path.is_file():
         path = path.parent
+        while path.name.lower() in _EXE_SUBFOLDERS and path.parent != path:  # ej. Juego\Binaries\Win64\juego.exe
+            path = path.parent
     if not path.is_dir():
         raise ValueError("La carpeta no existe")
     path = path.resolve()
@@ -176,6 +181,41 @@ def same_game_score(reference: Path, candidate: Path) -> float:
 STORE_ORDER = ["Steam", "Epic", "GOG", "Folder", "Manual"]
 
 
+# Restos que dejan las descargas en el nombre de la carpeta ("Jet-Set-Radio-SteamRIP.com", "Hozy [FitGirl Repack]")
+_JUNK = re.compile(
+    r"\[[^\]]*\]|\([^)]*\)|\b(steamrip|fitgirl|dodi|elamigos|repack|gog|codex|plaza|skidrow|rune|tenoke|empress|"
+    r"portable|multi\d*|v\d+(\.\d+)+\w*|build \d+)\b|\.(com|net|org)\b",
+    re.IGNORECASE,
+)
+
+
+def clean_name(folder_name: str) -> str:
+    """Nombre de juego a partir del nombre de su carpeta: sin restos de descargas ni guiones."""
+    name = _JUNK.sub(" ", folder_name)
+    name = re.sub(r"[-_.]+", " ", name)
+    name = " ".join(name.split())
+    return name or folder_name
+
+
+# Carpetas donde la gente suele tener juegos fuera de las tiendas: se agregan solas si existen
+COMMON_FOLDERS = ("Games", "Juegos", "Jogos")
+
+
+def default_folders() -> list[Path]:
+    import string
+
+    found = []
+    for letter in string.ascii_uppercase:
+        for name in COMMON_FOLDERS:
+            p = Path(f"{letter}:\\{name}")
+            try:
+                if p.is_dir():
+                    found.append(p)
+            except OSError:
+                pass
+    return found
+
+
 def list_folder_games(folders: list[Path]) -> list[Game]:
     """Juegos dentro de carpetas que eligió el usuario (ej. D:\\Juegos): cada subcarpeta con un .exe es un juego.
     Sirve para juegos que ninguna tienda registra."""
@@ -187,8 +227,70 @@ def list_folder_games(folders: list[Path]) -> list[Game]:
             continue  # disco desconectado o sin permiso
         for d in subdirs:
             if _has_exe(d):
-                games.append(Game("folder:" + _manual_id(d).split(":", 1)[1], d.name, d.resolve(), "", None, "Folder"))
+                games.append(Game("folder:" + _manual_id(d).split(":", 1)[1], clean_name(d.name), d.resolve(), "", None, "Folder"))
     return games
+
+
+def product_name(exe: Path) -> str:
+    """El nombre del producto que trae el .exe en sus datos ("Assassin's Creed"), o "" si no tiene."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+
+    version = ctypes.windll.version
+    size = version.GetFileVersionInfoSizeW(str(exe), None)
+    if not size:
+        return ""
+    buf = ctypes.create_string_buffer(size)
+    if not version.GetFileVersionInfoW(str(exe), 0, size, buf):
+        return ""
+    ptr, length = ctypes.c_void_p(), wintypes.UINT()
+    if not version.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ctypes.byref(ptr), ctypes.byref(length)) or not length.value:
+        langs = [(0x0409, 0x04B0)]
+    else:
+        codes = ctypes.cast(ptr, ctypes.POINTER(wintypes.WORD * (length.value // 2))).contents
+        langs = [(codes[i], codes[i + 1]) for i in range(0, len(codes) - 1, 2)]
+    for lang, page in langs:
+        for field in ("ProductName", "FileDescription"):
+            key = f"\\StringFileInfo\\{lang:04x}{page:04x}\\{field}"
+            if version.VerQueryValueW(buf, key, ctypes.byref(ptr), ctypes.byref(length)) and length.value > 1:
+                text = ctypes.wstring_at(ptr.value).strip()  # termina en el primer carácter nulo
+                if text and not re.search(r"(launcher|setup|uninstall|crash|unity|unreal|engine|autopatch|bootstrap|message|updater)", text, re.IGNORECASE):
+                    return text
+    return ""
+
+
+def main_exe(folder: Path, depth: int = 3) -> Path | None:
+    """El .exe principal de un juego (el más grande, sin contar instaladores ni desinstaladores)."""
+    found: list[Path] = []
+
+    def walk(d: Path, level: int) -> None:
+        try:
+            for e in os.scandir(d):
+                if e.is_file() and e.name.lower().endswith(".exe") and e.name.lower() not in _GENERIC and not re.match(r"(unins|setup|crash|redist|vc_?redist|dxsetup)", e.name.lower()):
+                    found.append(Path(e.path))
+                elif level > 1 and e.is_dir(follow_symlinks=False):
+                    walk(Path(e.path), level - 1)
+        except OSError:
+            pass
+
+    walk(folder, depth)
+    if not found:
+        return None
+    import difflib
+
+    want = group_key(clean_name(folder.name)).replace(" ", "")
+
+    def score(p: Path) -> tuple[float, int]:
+        name = group_key(p.stem).replace(" ", "")
+        try:
+            size = p.stat().st_size
+        except OSError:
+            size = 0
+        return difflib.SequenceMatcher(None, want, name).ratio(), size
+
+    return max(found, key=score)
 
 
 def _has_exe(folder: Path, depth: int = 3) -> bool:

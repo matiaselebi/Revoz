@@ -14,6 +14,8 @@ from revoz.core.providers import get_json
 # Código de Revoz -> nombres que usa Steam (en inglés). El primero es el exacto; el resto, el mismo idioma en otra región.
 STEAM_NAMES = {
     "es-419": ["Spanish - Latin America", "Spanish - Spain"],
+    "es-AR": ["Spanish - Latin America", "Spanish - Spain"],
+    "es-MX": ["Spanish - Latin America", "Spanish - Spain"],
     "es": ["Spanish - Spain", "Spanish - Latin America"],
     "en": ["English"],
     "pt": ["Portuguese - Brazil", "Portuguese - Portugal"],

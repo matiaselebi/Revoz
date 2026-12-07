@@ -228,6 +228,11 @@ class _JobBus(QObject):
     game_changed = Signal(list)  # audios que una actualización del juego volvió al original
 
 
+def _safe_name(name: str) -> str:
+    """Un nombre que Windows acepta como carpeta."""
+    return "".join("_" if c in '<>:"/\\|?*' else c for c in name).strip(" .") or "juego"
+
+
 class TranslationPage(QWidget):
     def __init__(
         self,
@@ -294,6 +299,9 @@ class TranslationPage(QWidget):
         voices = QPushButton(tr("Voces…"))
         voices.setToolTip(tr("Qué voz usa cada personaje y cómo se ajusta la duración"))
         voices.clicked.connect(self._open_voices)
+        folder = QPushButton(tr("Carpeta del proyecto"))
+        folder.setToolTip(tr("Abre la carpeta donde Revoz guarda este proyecto (las traducciones) y la voz traducida.") + f"\n{self.project_file}")
+        folder.clicked.connect(self._show_project_file)
         self.pause = QPushButton(tr("Pausar"))
         self.pause.clicked.connect(self._pause)
         self.pause.hide()
@@ -302,6 +310,7 @@ class TranslationPage(QWidget):
         auto_row.addWidget(self.pause)
         auto_row.addWidget(glossary)
         auto_row.addWidget(voices)
+        auto_row.addWidget(folder)
         prog_form.addRow(auto_row)
         self.job_bar = QProgressBar()
         self.job_bar.hide()
@@ -311,8 +320,11 @@ class TranslationPage(QWidget):
         prog_form.addRow(self.job_bar)
         prog_form.addRow(self.job_label)
         # --- instalar en el juego ---
-        self.install_btn = QPushButton(tr("Instalar en el juego"))
-        self.install_btn.setToolTip(tr("Reemplaza los audios del juego por la voz traducida. Antes guarda una copia de cada original."))
+        self.install_btn = QPushButton(tr("Reempaquetar e instalar"))
+        self.install_btn.setToolTip(
+            tr("Vuelve a armar los archivos del juego con los audios trabajados en Revoz (la voz traducida y los que editaste")
+            + " " + tr("en la carpeta Revoz) y reemplaza los del juego. Antes pregunta si guardar una copia de los originales.")
+        )  # fmt: skip
         self.install_btn.clicked.connect(self._install)
         self.restore_btn = QPushButton(tr("Restaurar original"))
         self.restore_btn.setToolTip(tr("Vuelve a poner los audios originales del juego."))
@@ -422,9 +434,31 @@ class TranslationPage(QWidget):
         self.player.next.connect(lambda: self._step(1))
         self.player.clip_chosen.connect(self._clip_from_wave)
         # Divisor entre la tabla y el reproductor: se ajusta arrastrando
+        # --- indicaciones para la IA, debajo del reproductor ---
+        self.instructions = QLineEdit()
+        self.instructions.setPlaceholderText(tr("Indicaciones para la IA: ej. «con acento cordobés, bien canchero» o «que suene enojado»"))
+        self.instructions.setToolTip(
+            tr("Se suman a las instrucciones que recibe la IA que elegiste, solo para estas pistas.") + "\n"
+            + tr("También llegan a la voz si es de OpenAI o ElevenLabs (acento, tono, emoción).")
+        )  # fmt: skip
+        self.instructions.returnPressed.connect(self._apply_instructions)
+        apply = QPushButton(tr("Aplicar y volver a traducir"))
+        apply.clicked.connect(self._apply_instructions)
+        self.instructions_target = QLabel()
+        self.instructions_target.setObjectName("hint")
+        ask_row = QHBoxLayout()
+        ask_row.addWidget(QLabel(tr("Indicaciones:")))
+        ask_row.addWidget(self.instructions, 1)
+        ask_row.addWidget(apply)
+        lower = QWidget()
+        lower_lay = QVBoxLayout(lower)
+        lower_lay.setContentsMargins(0, 0, 0, 0)
+        lower_lay.addWidget(self.player)
+        lower_lay.addLayout(ask_row)
+        lower_lay.addWidget(self.instructions_target)
         split = QSplitter(Qt.Vertical)
         split.addWidget(self.table)
-        split.addWidget(self.player)
+        split.addWidget(lower)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
         split.setChildrenCollapsible(False)
@@ -540,6 +574,44 @@ class TranslationPage(QWidget):
         all_checked = bool(rows) and all(self.project.lines[r].selected for r in rows)
         self.select_all.setText(tr("Quitar selección") if all_checked else tr("Seleccionar todo"))
         self.checked_label.setText(tr("{n} elegidas", n=total) if total else tr("Ninguna elegida: se usan las que muestra la tabla"))
+        if hasattr(self, "instructions_target"):
+            self._update_instructions_target()
+
+    def _instruction_rows(self) -> list[int]:
+        """A qué pistas van las indicaciones: las elegidas con la casilla, o si no, la que se está escuchando."""
+        chosen = [i for i, line in enumerate(self.project.lines) if line.selected]
+        if chosen:
+            return chosen
+        return [self.model.playing] if self.model.playing >= 0 else []
+
+    def _update_instructions_target(self) -> None:
+        rows = self._instruction_rows()
+        if not rows:
+            self.instructions_target.setText(tr("Tocá ▶ en una pista (o elegí varias con la casilla) para darle indicaciones a la IA."))
+        elif len(rows) == 1:
+            self.instructions_target.setText(tr("Se aplica a: {name}", name=self.project.lines[rows[0]].id))
+        else:
+            self.instructions_target.setText(tr("Se aplica a las {n} pistas elegidas.", n=len(rows)))
+
+    def _apply_instructions(self) -> None:
+        """Guarda las indicaciones en esas pistas, borra su traducción y su voz, y las vuelve a traducir."""
+        rows = self._instruction_rows()
+        if not rows:
+            self._update_instructions_target()
+            return
+        text = self.instructions.text().strip()
+        for r in rows:
+            line = self.project.lines[r]
+            line.instructions = text
+            line.translation = ""
+            line.dub_path = line.dub_key = ""
+            line.dub_fits = None
+            line.status = pj.TRANSCRIBED if line.original.strip() else pj.PENDING
+        self.model.set_checked(rows, True)  # la traducción automática toma las elegidas
+        self.model.reset()
+        self._save()
+        self._refresh_stats()
+        self._start_auto()
 
     def _show_error(self, message: str) -> None:
         QMessageBox.warning(self, "Revoz", message)
@@ -571,6 +643,8 @@ class TranslationPage(QWidget):
                 self.model.dataChanged.emit(self.model.index(r, PLAY), self.model.index(r, PLAY))
         self.player.load(self.project.lines[row])
         self.table.selectRow(self.proxy.mapFromSource(self.model.index(row, 0)).row())
+        self.instructions.setText(self.project.lines[row].instructions)
+        self._update_instructions_target()
 
     def _step(self, delta: int) -> None:
         """Anterior / siguiente según el orden en que se ve la tabla."""
@@ -631,7 +705,7 @@ class TranslationPage(QWidget):
         opts = dialog.options()
         self._export_audio_to = dialog.export_audio_dir()
         opts.tts, opts.dub_dir = self.tts or {}, self.dub_dir
-        opts.tts_key = (self.get_key("ElevenLabs") if self.get_key else "") or ""
+        opts.tts_keys = {n: (self.get_key(n) if self.get_key else "") or "" for n, p in opts.tts.items() if p.needs_key}
         # Las elegidas con la casilla; si no hay ninguna, las que muestra el filtro, en el orden de la tabla
         opts.only = self._chosen_rows() or self._visible_rows()
         self._last_rows = list(opts.only)
@@ -751,19 +825,28 @@ class TranslationPage(QWidget):
 
     # --- instalar en el juego ---
 
+    def _backups(self) -> Path | None:
+        """Dónde están (o van) las copias de los originales: la carpeta elegida, o la de Revoz."""
+        return Path(self.project.backup_dir) if self.project.backup_dir else self.backup_dir
+
     def _update_install_state(self, extra: str = "") -> None:
         can = bool(self.game_path and self.backup_dir)
-        n = install.installed(self.backup_dir) if can else 0
+        n = install.installed(self._backups()) if can else 0
         self.install_btn.setEnabled(can and self.engine is None)
         self.restore_btn.setEnabled(can and n > 0 and self.engine is None)
-        text = tr("En el juego: {n} audios traducidos instalados.", n=n) if n else tr("En el juego: nada instalado (está el original).")
+        if n:
+            text = tr("En el juego: {n} audios traducidos instalados.", n=n)
+        elif self.project.installed_without_copy:
+            text = tr("En el juego: audios instalados sin copia del original (Restaurar no puede volver atrás).")
+        else:
+            text = tr("En el juego: nada instalado (está el original).")
         self.install_state.setText(text + (f" {extra}" if extra else ""))
 
     def _check_game_changed(self) -> None:
         """En segundo plano: ¿una actualización del juego pisó audios que había instalado Revoz?"""
-        if not (self.game_path and self.backup_dir) or not install.installed(self.backup_dir):
+        if not (self.game_path and self.backup_dir) or not install.installed(self._backups()):
             return
-        game, backups, bus = self.game_path, self.backup_dir, self.job_bus
+        game, backups, bus = self.game_path, self._backups(), self.job_bus
         threading.Thread(target=lambda: self._emit(bus.game_changed, install.changed(game, backups)), daemon=True).start()
 
     def _on_game_changed(self, changed: list) -> None:
@@ -771,27 +854,79 @@ class TranslationPage(QWidget):
             self._update_install_state(tr("El juego se actualizó y {n} volvieron al original: tocá Instalar para ponerlos de nuevo.", n=len(changed)))
 
     def _install(self) -> None:
-        lines = [line for line in self.project.lines if line.dub_path and Path(line.dub_path).is_file()]
+        """Reempaquetar e instalar: la voz traducida y los audios editados en <juego>/Revoz, con o sin copia del original."""
+        dubbed = [line for line in self.project.lines if line.dub_path and Path(line.dub_path).is_file()]
+        lines = dubbed + install.edited(self.project.lines, self.game_path)
         if not lines:
-            QMessageBox.information(self, "Revoz", tr("Todavía no hay voz traducida. Usá \"Traducir automáticamente\" con \"Generar la voz traducida\" marcado."))
+            QMessageBox.information(
+                self, "Revoz",
+                tr("Todavía no hay voz traducida ni audios editados en la carpeta Revoz.") + "\n\n"
+                + tr("Usá \"Traducir automáticamente\" con \"Generar la voz traducida\" marcado, o editá los audios extraídos."),
+            )  # fmt: skip
             return
-        answer = QMessageBox.question(
-            self, "Revoz",
-            tr("Se van a reemplazar {n} audios del juego por la voz traducida.", n=len(lines)) + "\n\n"
-            + tr("Antes se guarda una copia de cada original en:") + f"\n{self.backup_dir}\n\n"
-            + tr("Si el juego tiene modo online con anticheat, usá la traducción solo para jugar offline.") + "\n\n"
-            + tr("Cerrá el juego antes de seguir. ¿Instalar?"),
-        )  # fmt: skip
-        if answer != QMessageBox.Yes:
-            return
+        text = tr("Se van a reempaquetar e instalar {n} audios en el juego.", n=len(lines))
+        if len(lines) > len(dubbed):
+            text += "\n" + tr("{n} son audios que editaste en la carpeta Revoz.", n=len(lines) - len(dubbed))
+        text += "\n\n" + tr("Si el juego tiene modo online con anticheat, usá la traducción solo para jugar offline.")
+        text += "\n" + tr("Cerrá el juego antes de seguir.")
+        backups = self._backups()
+        if install.installed(backups):  # ya hay copias: se siguen usando las mismas
+            text += "\n\n" + tr("Las copias de los originales siguen en:") + f"\n{backups}\n\n" + tr("¿Instalar?")
+            if QMessageBox.question(self, "Revoz", text) != QMessageBox.Yes:
+                return
+            keep = backups
+        else:
+            keep = self._ask_backup(text)
+            if keep is False:
+                return
         targets = valve.targets(self.game_path)  # audios extraídos de paquetes: dónde se instala cada uno
-        self._run_install("install", lambda progress: install.install(lines, self.game_path, self.backup_dir, progress, targets))
+        self._without_copy = keep is None
+        game = self.game_path
+        if keep is None:
+            self._run_install("install", lambda progress: install.install_without_copy(lines, game, progress, targets))
+        else:
+            self._run_install("install", lambda progress: install.install(lines, game, keep, progress, targets))
+
+    def _ask_backup(self, text: str):
+        """¿Guardar copia de los originales? Devuelve la carpeta, None (pisar sin copia) o False (cancelar)."""
+        from PySide6.QtWidgets import QFileDialog
+
+        box = QMessageBox(QMessageBox.Question, "Revoz", text + "\n\n" + tr("¿Guardar una copia de los archivos originales del juego? Con la copia, \"Restaurar original\" los vuelve a poner."), parent=self)
+        here = box.addButton(tr("Guardar copia (recomendado)"), QMessageBox.AcceptRole)
+        elsewhere = box.addButton(tr("Guardar copia en…"), QMessageBox.AcceptRole)
+        none = box.addButton(tr("No guardar copia"), QMessageBox.DestructiveRole)
+        box.addButton(tr("Cancelar"), QMessageBox.RejectRole)
+        box.setDefaultButton(here)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is here:
+            self.project.backup_dir = ""
+            self._save()
+            return self.backup_dir
+        if clicked is elsewhere:
+            folder = QFileDialog.getExistingDirectory(self, tr("Carpeta para las copias de los originales"), str(Path.home()))
+            if not folder:
+                return False
+            self.project.backup_dir = str(Path(folder) / f"Revoz - originales de {_safe_name(self.project.game)}")
+            self._save()
+            return Path(self.project.backup_dir)
+        if clicked is none:
+            answer = QMessageBox.warning(
+                self, "Revoz",
+                tr("Sin copia, la única forma de volver al audio original es que la tienda baje los archivos de nuevo") + " "
+                + tr("(en Steam: clic derecho en el juego > Propiedades > Archivos instalados > Verificar integridad).") + "\n\n"
+                + tr("¿Pisar los originales igual?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )  # fmt: skip
+            return None if answer == QMessageBox.Yes else False
+        return False
 
     def _restore(self) -> None:
-        n = install.installed(self.backup_dir)
+        backups = self._backups()
+        n = install.installed(backups)
         answer = QMessageBox.question(self, "Revoz", tr("Se van a volver a poner los {n} audios originales del juego. ¿Seguir?", n=n))
         if answer == QMessageBox.Yes:
-            self._run_install("restore", lambda progress: install.restore(self.game_path, self.backup_dir))
+            self._run_install("restore", lambda progress: install.restore(self.game_path, backups))
 
     def _run_install(self, what: str, job) -> None:
         self.install_btn.setEnabled(False)
@@ -827,6 +962,10 @@ class TranslationPage(QWidget):
             QMessageBox.warning(self, "Revoz", tr("No se pudo terminar. Lo que se alcanzó a cambiar volvió al original.") + f"\n\n{detail}")
             return
         if what == "install":
+            if result.done:  # con copia, Restaurar sirve; sin copia, queda anotado para avisarlo
+                self.project.installed_without_copy = getattr(self, "_without_copy", False)
+                self._save()
+                self._update_install_state()
             text = tr("Listo: {n} audios traducidos instalados en el juego.", n=result.done)
         else:
             text = tr("Listo: {n} audios originales restaurados.", n=result.done)
@@ -842,6 +981,15 @@ class TranslationPage(QWidget):
         if self.engine:
             self.engine.stop.set()
         self.player.stop()
+
+    def _show_project_file(self) -> None:
+        """El Explorador de Windows en la carpeta de proyectos, con el archivo de este proyecto marcado."""
+        import subprocess
+
+        if self.project_file.is_file():
+            subprocess.Popen(["explorer", "/select,", str(self.project_file)])
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.project_file.parent)))
 
     def _open_voices(self) -> None:
         if VoicesDialog(self, self.project, self.tts or {}, self.get_key or (lambda n: None)).exec() == VoicesDialog.Accepted:

@@ -171,3 +171,27 @@ def test_non_translators_say_so():
     with pytest.raises(ProviderError):
         pv.ElevenLabs().translate("k", REQ)
     assert {p.name for p in pv.BUILTIN if p.can_translate} >= {"OpenAI", "Anthropic", "DeepL", "Ollama (local, gratis)"}
+
+
+def test_any_language_or_accent_written_by_hand():
+    req = Request([Item("1", "Hello")], "custom:español chileno", {}, {}, "")
+    assert "into español chileno." in pv.build_prompt(req)[0]
+    assert "voseo" in pv.build_prompt(Request([Item("1", "Hi")], "es-AR", {}, {}, ""))[0]  # rioplatense
+    assert pv.supports(None, "custom:wolof")  # los modelos de lenguaje traducen cualquier idioma
+    assert not pv.supports({"es", "en"}, "custom:wolof")  # DeepL/Google no pueden confirmarlo
+    assert {"sw", "yo", "zu", "am", "wo"} <= {code for code, _ in pv.TARGET_LANGUAGES}
+
+
+def test_any_voice_can_be_picked_for_a_hand_written_language():
+    from revoz.core import tts
+
+    assert tts.matches_language("es-AR", "custom:español chileno")
+    assert tts.matches_language("es-MX", "es-AR") and not tts.matches_language("en-US", "es-AR")
+
+
+def test_user_instructions_go_into_the_prompt_for_that_line():
+    req = Request([Item("1", "Freeze!", "barney", "con acento cordobés, bien canchero"), Item("2", "Hello", "gman")], "es-419", {}, {}, "")
+    system, user = pv.build_prompt(req)
+    assert '"note"' in system and "follow it" in system
+    lines = json.loads(user)["lines"]
+    assert lines[0]["note"] == "con acento cordobés, bien canchero" and "note" not in lines[1]

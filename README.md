@@ -53,7 +53,7 @@ It scans your Steam library, tells you which games have audio that can be transl
     - **Translate only part of an audio**: type **From / To** or drag over the waveform.
     - **Player** at the bottom with the waveform (like Audacity), play/pause, previous, next and a time bar.
     - **Translated voice**: a voice for each character (Windows voices, free; Piper and ElevenLabs optional), with a Try button and a Spread voices button. If it's too long the voice first speaks faster, then it's sped up without changing the pitch so it fits the original's time, and saved in the same format as the game's audio. Lines that still don't fit are flagged. A pronunciation dictionary fixes names the voice says wrong.
-    - **Dialogue box** on each game page: the audio format, its folder, and whether Revoz reads it, can extract it, needs a plugin or it's encrypted. Valve games (`.vpk`) have an **Extract** button that takes the voices out to `<game>/Revoz` so they can be translated; you can sort them into per-character subfolders and Revoz uses the folder name as the character.
+    - **Dialogue box** on each game page: the audio format, its folder, and whether Revoz reads it, can extract it, needs a plugin or it's encrypted. Valve games (`.vpk`), Wwise, FMOD and CRI (unencrypted) have an **Extract** button that takes the voices out to `<game>/Revoz` as WAV so they can be translated (Wwise, FMOD and CRI are read with [vgmstream](https://github.com/vgmstream/vgmstream), included in Revoz). Unity games are read with [UnityPy](https://github.com/K0lb3/UnityPy), keeping each clip's name. Ren'Py (`.rpa`), id Tech (`.pk3`, `.pk4`), Quake (`.pak`) and XACT (`.xwb`) packages are read too. Custom packages that just hold WAV files (like Getting Up's `.rpe`) are detected too. Translations go back into packages by replacing each clip in place at the same size, for uncompressed audio; you can sort them into per-character subfolders and Revoz uses the folder name as the character.
     - **Install into the game**: replaces the game's audio with the translated voice (in the same format as the original) after backing up every original outside the game folder. **Restore original** puts everything back with one click, and Revoz notices when a store update changes those files.
     - **Export the translated audio** as WAV files, keeping the same paths as in the game.
     - **Test mode**: do only the first N lines of what the table shows (e.g. filter by a character) to check quality and cost first.
@@ -69,7 +69,7 @@ It scans your Steam library, tells you which games have audio that can be transl
 
 Get `Revoz.exe` from the [Releases](../../releases) page: one file, no installer and no Python needed.
 Windows may show "Windows protected your PC" because the file isn't signed: click **More info** and then **Run anyway**.
-What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md). Third-party software included in the `.exe` and its licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### Requirements
 
@@ -281,6 +281,8 @@ Contributions are welcome: game plugins, AI services, format detection and trans
 ### License
 
 [MIT](LICENSE). You can use, modify and share Revoz, including in your own projects, as long as you keep the license notice.
+The ready-made `Revoz.exe` includes third-party software under the GPL (FFmpeg's video encoders), so the `.exe` as a whole
+is distributed under the GPL-3.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Revoz uses [PySide6](https://doc.qt.io/qtforpython/) (Qt for Python, LGPL-3.0), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and CTranslate2 (MIT), and [PyAV](https://github.com/PyAV-Org/PyAV) (BSD), which includes FFmpeg (LGPL). Whisper models are downloaded from Hugging Face the first time they're used.
 
@@ -335,7 +337,7 @@ Analiza tu biblioteca de Steam, te dice qué juegos tienen audio que se puede tr
     - **Traducir solo una parte del audio**: escribí **Desde / Hasta** o arrastrá sobre la onda.
     - **Reproductor** abajo con la onda del sonido (como Audacity), play/pausa, anterior, siguiente y barra de tiempo.
     - **Voz traducida**: una voz por personaje (voces de Windows, gratis; Piper y ElevenLabs opcionales), con botón Probar y botón Repartir voces. Si queda larga, primero la voz habla más rápido y después se acelera sin cambiar el tono para que entre en el tiempo del original y se guarda en el mismo formato que el audio del juego. Las que igual no entran quedan marcadas. Un diccionario de pronunciación corrige los nombres que la voz dice mal.
-    - **Cuadro Diálogos** en la página de cada juego: el formato del audio, su carpeta, y si Revoz lo lee, lo puede extraer, necesita un plugin o está cifrado. Los juegos de Valve (`.vpk`) tienen un botón **Extraer** que saca las voces a `<juego>/Revoz` para poder traducirlas; si querés, ordenalas en subcarpetas por personaje y Revoz usa el nombre de la carpeta como personaje.
+    - **Cuadro Diálogos** en la página de cada juego: el formato del audio, su carpeta, y si Revoz lo lee, lo puede extraer, necesita un plugin o está cifrado. Los juegos de Valve (`.vpk`), Wwise, FMOD y CRI (sin cifrar) tienen un botón **Extraer** que saca las voces a `<juego>/Revoz` en WAV para poder traducirlas (Wwise, FMOD y CRI se leen con [vgmstream](https://github.com/vgmstream/vgmstream), que viene con Revoz). Los juegos de Unity se leen con [UnityPy](https://github.com/K0lb3/UnityPy), con el nombre de cada audio. También lee paquetes de Ren'Py (`.rpa`), id Tech (`.pk3`, `.pk4`), Quake (`.pak`) y XACT (`.xwb`). También detecta paquetes propios que solo guardan WAV (como los `.rpe` de Getting Up). La traducción vuelve a los paquetes reemplazando cada audio en el mismo lugar y con el mismo tamaño, cuando el audio no está comprimido; si querés, ordenalas en subcarpetas por personaje y Revoz usa el nombre de la carpeta como personaje.
     - **Instalar en el juego**: reemplaza los audios del juego por la voz traducida (en el mismo formato que el original), después de guardar una copia de cada original fuera de la carpeta del juego. **Restaurar original** deja todo como estaba con un clic, y Revoz se da cuenta si una actualización de la tienda cambió esos archivos.
     - **Exportar el audio traducido** como archivos WAV, con las mismas rutas que en el juego.
     - **Modo prueba**: hace solo las primeras N líneas de lo que muestra la tabla (por ejemplo, filtrando por un personaje) para ver la calidad y el costo primero.
@@ -351,7 +353,7 @@ Analiza tu biblioteca de Steam, te dice qué juegos tienen audio que se puede tr
 
 Bajá `Revoz.exe` de la página de [Releases](../../releases): un solo archivo, sin instalador y sin Python.
 Windows puede mostrar "Windows protegió tu PC" porque el archivo no está firmado: tocá **Más información** y después **Ejecutar de todas formas**.
-Lo que cambió en cada versión está en [CHANGELOG.md](CHANGELOG.md).
+Lo que cambió en cada versión está en [CHANGELOG.md](CHANGELOG.md). El software de terceros que trae el `.exe` y sus licencias: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### Requisitos
 
@@ -563,5 +565,7 @@ Las contribuciones son bienvenidas: plugins de juegos, servicios de IA, detecci�
 ### Licencia
 
 [MIT](LICENSE). Podés usar, modificar y compartir Revoz, incluso en tus propios proyectos, siempre que mantengas el aviso de licencia.
+El `Revoz.exe` armado trae software de terceros bajo la GPL (los codificadores de video de FFmpeg), así que el `.exe` como
+conjunto se distribuye bajo la GPL-3.0; ver [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Revoz usa [PySide6](https://doc.qt.io/qtforpython/) (Qt para Python, LGPL-3.0), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) y CTranslate2 (MIT), y [PyAV](https://github.com/PyAV-Org/PyAV) (BSD), que incluye FFmpeg (LGPL). Los modelos de Whisper se descargan de Hugging Face la primera vez que se usan.

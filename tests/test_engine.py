@@ -388,3 +388,33 @@ def test_voice_is_picked_automatically_when_none_chosen(tmp_path: Path):
     opts.tts = {"Windows": tts}
     _engine(tmp_path, project).run(opts)
     assert project.default_voice == "Windows:mx"
+
+
+def test_instructions_reach_voices_that_understand_them(tmp_path: Path):
+    project = _voice_project(tmp_path, ["hola"])
+    project.lines[0].instructions = "con acento cordobés"
+    tts = FakeTTS()
+    seen = []
+    plain = tts.synthesize
+    tts.synthesize = lambda jobs, key="": (seen.extend((j.instructions, key) for j in jobs), plain(jobs, key))
+    _engine(tmp_path, project).run(_voice_opts(tts, tmp_path))
+    assert seen == [("", "")]  # una voz que no las entiende no las recibe
+    tts.uses_instructions = True
+    project.lines[0].dub_path = ""
+    _engine(tmp_path, project).run(_voice_opts(tts, tmp_path, tts_keys={"Fake": "clave"}))
+    assert seen[-1] == ("con acento cordobés", "clave")  # y no sale de la caché: cambió cómo decirlo
+
+
+def test_openai_and_elevenlabs_send_the_instructions(tmp_path: Path, monkeypatch):
+    from revoz.core import tts
+
+    sent = []
+    monkeypatch.setattr(tts, "post_bytes", lambda url, headers, body: sent.append((url, body)) or b"\0\0" * 240)
+    tts.OpenAIVoices().synthesize([tts.Job("Hola", "coral", tmp_path / "a.wav", 1.2, "acento porteño")], "k")
+    tts.ElevenLabsVoices().synthesize([tts.Job("Hola", "v1", tmp_path / "b.wav", 1.0, "enojado")], "k")
+    tts.ElevenLabsVoices().synthesize([tts.Job("Hola", "v1", tmp_path / "c.wav")], "k")
+    (_, openai), (_, tagged), (_, normal) = sent
+    assert openai["input"] == "Hola" and openai["instructions"] == "acento porteño. Speak about 20% faster than normal."
+    assert tagged["text"] == "[enojado] Hola" and tagged["model_id"] == "eleven_v3"
+    assert normal["text"] == "Hola" and normal["model_id"] == "eleven_multilingual_v2"
+    assert all((tmp_path / n).is_file() for n in ("a.wav", "b.wav", "c.wav"))

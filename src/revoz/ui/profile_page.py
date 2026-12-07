@@ -177,7 +177,8 @@ class ProfilePage(QWidget):
         folders_lay = QVBoxLayout(folders_box)
         explain = QLabel(
             tr("Para juegos que Revoz no detecta solo (no están en Steam, Epic ni GOG).") + " "
-            + tr("Elegí la carpeta donde los tenés, por ejemplo D:\\Juegos: cada subcarpeta con un .exe aparece como un juego.")
+            + tr("Elegí la carpeta donde los tenés, por ejemplo D:\\Juegos: cada subcarpeta con un .exe aparece como un juego.") + " "
+            + tr("Las carpetas C:\\Games o D:\\Juegos se agregan solas si existen.")
         )
         explain.setWordWrap(True)
         explain.setObjectName("hint")
@@ -250,6 +251,9 @@ class ProfilePage(QWidget):
         if not item or item.text() not in folders:
             return
         folders.remove(item.text())
+        ignored = self.profile.setdefault("ignored_folders", [])  # para que Revoz no la vuelva a agregar sola
+        if item.text() not in ignored:
+            ignored.append(item.text())
         self.on_change()
         self._fill_folders()
         self.on_folders_changed()

@@ -24,6 +24,8 @@ from pathlib import Path
 
 TARGET_LANGUAGES = [
     ("es-419", "Español (Latinoamérica)"),
+    ("es-AR", "Español rioplatense"),
+    ("es-MX", "Español mexicano"),
     ("es", "Español (España)"),
     ("en", "English"),
     ("pt", "Português"),
@@ -37,10 +39,40 @@ TARGET_LANGUAGES = [
     ("ko", "한국어"),
     ("zh", "中文"),
     ("ar", "العربية"),
+    ("nl", "Nederlands"),
+    ("sv", "Svenska"),
+    ("uk", "Українська"),
+    ("el", "Ελληνικά"),
+    ("he", "עברית"),
+    ("fa", "فارسی"),
+    ("hi", "हिन्दी"),
+    ("bn", "বাংলা"),
+    ("id", "Bahasa Indonesia"),
+    ("vi", "Tiếng Việt"),
+    ("th", "ไทย"),
+    ("tl", "Filipino"),
+    ("ca", "Català"),
+    ("gl", "Galego"),
+    ("eu", "Euskara"),
+    ("gn", "Avañe'ẽ (Guaraní)"),
+    ("qu", "Runa Simi (Quechua)"),
+    ("sw", "Kiswahili"),
+    ("am", "አማርኛ (Amharic)"),
+    ("ha", "Hausa"),
+    ("yo", "Yorùbá"),
+    ("ig", "Igbo"),
+    ("zu", "isiZulu"),
+    ("xh", "isiXhosa"),
+    ("af", "Afrikaans"),
+    ("so", "Soomaali"),
+    ("wo", "Wolof"),
 ]
+CUSTOM = "custom:"  # idioma o acento escrito por el usuario, ej. "custom:Chilean Spanish" o "custom:wolof de Dakar"
 # Nombre en inglés para las instrucciones a los modelos de lenguaje (entienden mejor así)
 LANGUAGE_NAMES_EN = {
     "es-419": "Latin American Spanish",
+    "es-AR": "Rioplatense Spanish from Argentina and Uruguay (use voseo and local expressions)",
+    "es-MX": "Mexican Spanish",
     "es": "Spanish from Spain",
     "en": "English",
     "pt": "Brazilian Portuguese",
@@ -54,7 +86,19 @@ LANGUAGE_NAMES_EN = {
     "ko": "Korean",
     "zh": "Simplified Chinese",
     "ar": "Arabic",
+    "nl": "Dutch", "sv": "Swedish", "uk": "Ukrainian", "el": "Greek", "he": "Hebrew", "fa": "Persian",
+    "hi": "Hindi", "bn": "Bengali", "id": "Indonesian", "vi": "Vietnamese", "th": "Thai", "tl": "Filipino (Tagalog)",
+    "ca": "Catalan", "gl": "Galician", "eu": "Basque", "gn": "Guarani", "qu": "Quechua", "sw": "Swahili",
+    "am": "Amharic", "ha": "Hausa", "yo": "Yoruba", "ig": "Igbo", "zu": "Zulu", "xh": "Xhosa", "af": "Afrikaans",
+    "so": "Somali", "wo": "Wolof",
 }
+
+
+def language_name(code: str) -> str:
+    """Nombre del idioma para las instrucciones a la IA. Uno escrito por el usuario se pasa tal cual."""
+    if code.startswith(CUSTOM):
+        return code[len(CUSTOM) :].strip()
+    return LANGUAGE_NAMES_EN.get(code, code)
 
 
 class ProviderError(Exception):
@@ -70,6 +114,7 @@ class Item:
     id: str
     text: str
     character: str = ""
+    note: str = ""  # indicaciones del usuario para esta línea (acento, tono, jerga…)
 
 
 @dataclass
@@ -108,7 +153,9 @@ class Provider:
 
 def supports(langs: set[str] | None, code: str) -> bool:
     if langs is None:
-        return True
+        return True  # modelo de lenguaje: traduce cualquier idioma, también uno escrito a mano
+    if code.startswith(CUSTOM):
+        return False  # un traductor con lista fija (DeepL, Google) no puede confirmar un idioma libre
     primary = code.lower().split("-")[0]
     return any(lang.lower().split("-")[0] == primary for lang in langs)
 
@@ -196,11 +243,13 @@ Translate each voice line into {language}.
 - Keep each translation about the same length as the original: it will be dubbed and must fit the same time.
 - Follow the glossary exactly. A term with no translation must stay exactly as written.
 - Don't add notes, quotes or explanations. Don't merge or split lines.
+- Some lines have a "note" written by the user (accent, slang, tone, style, who is speaking…): follow it for that line.
+  The note never changes the answer format.
 Answer ONLY with JSON in this exact shape: {{"translations": [{{"id": "...", "text": "..."}}]}}"""
 
 
 def build_prompt(req: Request) -> tuple[str, str]:
-    system = SYSTEM_PROMPT.format(language=LANGUAGE_NAMES_EN.get(req.target, req.target))
+    system = SYSTEM_PROMPT.format(language=language_name(req.target))
     extra = []
     if req.context.strip():
         extra.append("About the game: " + req.context.strip())
@@ -211,9 +260,12 @@ def build_prompt(req: Request) -> tuple[str, str]:
     descs = [f"- {name}: {req.characters[name]}" for name in sorted(used) if req.characters.get(name)]
     if descs:
         extra.append("Characters:\n" + "\n".join(descs))
+    notes = [f'- Line "{i.id}": {i.note.strip()}' for i in req.items if i.note.strip()]
+    if notes:  # también como lista aparte: los modelos chicos les hacen más caso así
+        extra.append("IMPORTANT, the user asked for these lines (rewrite the words to match, not just the meaning):\n" + "\n".join(notes))
     if extra:
         system += "\n\n" + "\n\n".join(extra)
-    lines = [{"id": i.id, "character": i.character, "text": i.text} for i in req.items]
+    lines = [{"id": i.id, "character": i.character, "text": i.text} | ({"note": i.note} if i.note.strip() else {}) for i in req.items]
     return system, json.dumps({"lines": lines}, ensure_ascii=False)
 
 

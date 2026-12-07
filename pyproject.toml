@@ -1,6 +1,6 @@
 [project]
 name = "revoz"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 description = "Herramienta open source para traducir las voces de videojuegos con la IA que elija cada usuario."
 requires-python = ">=3.11"

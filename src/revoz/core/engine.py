@@ -42,7 +42,7 @@ class Options:
     only: list[int] | None = None  # índices de las líneas a considerar, en orden (ej. las que muestra el filtro)
     voice: bool = False  # generar la voz traducida
     tts: dict = field(default_factory=dict)  # nombre -> TTSProvider
-    tts_key: str = ""  # clave de ElevenLabs (si se usa)
+    tts_keys: dict = field(default_factory=dict)  # nombre de la voz -> su clave (ElevenLabs, OpenAI)
     dub_dir: Path | None = None  # dónde guardar los audios traducidos del proyecto
 
 
@@ -287,13 +287,15 @@ class Engine:
         text = pj.spoken_text(self.project, line.translation)
         target = pj.target_length(line)
 
+        how = line.instructions if getattr(provider, "uses_instructions", False) else ""  # las demás voces no las entienden
+
         def speak(speed: float) -> Path:
-            """Genera (o toma de la caché) la voz a esa velocidad. Misma voz, texto y velocidad: no se repite ni se paga."""
-            path = opts.dub_dir / ".cache" / (hashlib.sha256(f"{voice}|{text}|{speed:.2f}".encode()).hexdigest() + ".wav")
+            """Genera (o toma de la caché) la voz a esa velocidad. Misma voz, texto, indicaciones y velocidad: no se repite ni se paga."""
+            path = opts.dub_dir / ".cache" / (hashlib.sha256(f"{voice}|{how}|{text}|{speed:.2f}".encode()).hexdigest() + ".wav")
             if path.is_file():
                 summary.from_cache += 1
             else:
-                provider.synthesize([Job(text, voice_id, path, speed)], opts.tts_key)
+                provider.synthesize([Job(text, voice_id, path, speed, how)], opts.tts_keys.get(provider_name, ""))
             return path
 
         try:
@@ -343,6 +345,8 @@ class Engine:
     def _cache_key(self, line: pj.Line, opts: Options) -> str:
         p = self.project
         extra = [p.glossary, p.context, line.character, p.characters.get(line.character, "")]
+        if line.instructions.strip():  # otra indicación del usuario = otra traducción
+            extra.append(line.instructions.strip())
         return translation_key(line.original, opts.target, opts.provider.name, opts.model, extra)
 
     def _translate_batch(self, batch: list[int], opts: Options, summary: Summary) -> bool:
@@ -367,7 +371,7 @@ class Engine:
             return False
 
         request = Request(
-            [Item(str(i), lines[i].original, lines[i].character) for i in to_send],
+            [Item(str(i), lines[i].original, lines[i].character, lines[i].instructions) for i in to_send],
             opts.target,
             dict(self.project.glossary),
             dict(self.project.characters),
